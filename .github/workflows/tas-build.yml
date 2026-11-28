@@ -1,0 +1,92 @@
+name: TAS Build (Windows x64)
+
+# Builds DuckStation at commit 030a617 plus duckstation-tas.patch on GitHub's servers.
+# Starts by itself when you commit to the branch "tas", or manually from the Actions tab.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - tas
+
+permissions:
+  contents: read
+
+jobs:
+  tas-windows-x64:
+    name: "TAS build x64"
+    runs-on: windows-2025
+    timeout-minutes: 240
+    steps:
+    - name: Keep LF line endings
+      shell: bash
+      run: git config --global core.autocrlf false
+
+    - name: Get the patch from this branch
+      uses: actions/checkout@v7
+      with:
+        path: tas-files
+        sparse-checkout: duckstation-tas.patch
+        sparse-checkout-cone-mode: false
+
+    - name: Get DuckStation at the commit the patch was made for
+      uses: actions/checkout@v7
+      with:
+        ref: 030a61799fdd2236254bffed232b60620ae91954
+        path: duckstation
+        fetch-depth: 0
+
+    - name: Apply the TAS patch
+      shell: bash
+      working-directory: duckstation
+      run: |
+        git apply --ignore-whitespace --verbose ../tas-files/duckstation-tas.patch
+        git status --short
+
+    - name: Download x64 Dependencies
+      shell: bash
+      working-directory: duckstation
+      run: |
+        DEPS_VERSION=$(cat dep/PREBUILT-VERSION)
+        curl --fail --retry 5 --retry-all-errors -LO "https://github.com/duckstation/dependencies/releases/download/$DEPS_VERSION/deps-windows-qt-installer-x64.7z"
+        sha256sum --check --ignore-missing dep/PREBUILT-SHA256SUMS
+        7z x -odep/prebuilt deps-windows-qt-installer-x64.7z
+        rm deps-windows-qt-installer-x64.7z
+
+    - name: Download Patch Archives
+      shell: cmd
+      working-directory: duckstation
+      run: |
+        cd data/resources
+        curl --retry 5 --retry-all-errors -LO "https://github.com/duckstation/chtdb/releases/download/latest/cheats.zip"
+        curl --retry 5 --retry-all-errors -LO "https://github.com/duckstation/chtdb/releases/download/latest/patches.zip"
+
+    - name: Update RC Version Fields
+      shell: cmd
+      working-directory: duckstation
+      run: |
+        cd src\scmversion
+        call update_rc_version.bat
+        cd ..\..
+        git update-index --assume-unchanged src/duckstation-qt/duckstation-qt.rc src/installer/installer.rc src/uninstaller/uninstaller.rc
+
+    - name: Compile
+      shell: cmd
+      working-directory: duckstation
+      run: |
+        call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+        msbuild duckstation.slnx -t:Build -p:Platform=x64;Configuration=ReleaseLTCG-Clang
+
+    - name: Clean up and zip
+      shell: cmd
+      working-directory: duckstation
+      run: |
+        del /Q bin\x64\*.pdb bin\x64\*.exp bin\x64\*.lib bin\x64\*.iobj bin\x64\*.ipdb bin\x64\common-tests*
+        del /Q bin\x64\installer-*.exe bin\x64\uninstaller-*.exe bin\x64\updater-*.exe
+        "C:\Program Files\7-Zip\7z.exe" a -mx9 -r ..\duckstation-tas-windows-x64.zip ./bin/x64/*
+
+    - name: Upload the build
+      uses: actions/upload-artifact@v7
+      with:
+        path: "duckstation-tas-windows-x64.zip"
+        archive: false
+        if-no-files-found: error
