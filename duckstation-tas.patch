@@ -2403,10 +2403,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..8c08b28
+index 0000000..ced393f
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,966 @@
+@@ -0,0 +1,968 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -2435,6 +2435,8 @@ index 0000000..8c08b28
 +
 +#include <algorithm>
 +#include <set>
++
++#include "moc_tasstudiowindow.cpp"
 +
 +namespace {
 +
