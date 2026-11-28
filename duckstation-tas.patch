@@ -1,0 +1,3553 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 8cf60d4..b0b040e 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -96,6 +96,8 @@ add_library(core
+   input_types.h
+   imgui_overlays.cpp
+   imgui_overlays.h
++  input_movie.cpp
++  input_movie.h
+   interrupt_controller.cpp
+   interrupt_controller.h
+   jogcon.cpp
+diff --git a/src/core/analog_controller.cpp b/src/core/analog_controller.cpp
+index ba858f4..9a53933 100644
+--- a/src/core/analog_controller.cpp
++++ b/src/core/analog_controller.cpp
+@@ -19,7 +19,10 @@
+ #include "IconsPromptFont.h"
+ #include "fmt/format.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <utility>
+ 
+ LOG_CHANNEL(Controller);
+ 
+@@ -164,10 +167,8 @@ void AnalogController::SetBindState(u32 index, float value)
+     // analog toggle
+     if (value >= m_button_deadzone)
+     {
+-      if (m_command == Command::Idle)
+-        ProcessAnalogModeToggle();
+-      else
+-        m_analog_toggle_queued = true;
++      m_movie_analog_pressed = true;
++      PressAnalogButton();
+     }
+ 
+     return;
+@@ -318,6 +319,65 @@ void AnalogController::SetAnalogMode(bool enabled, bool show_message)
+   }
+ }
+ 
++void AnalogController::PressAnalogButton()
++{
++  if (m_command == Command::Idle)
++    ProcessAnalogModeToggle();
++  else
++    m_analog_toggle_queued = true;
++}
++
++bool AnalogController::GetMovieInput(MovieInput* out)
++{
++  out->buttons = m_button_state;
++  for (size_t i = 0; i < m_axis_state.size(); i++)
++    out->axes[i] = m_axis_state[i];
++  out->analog_toggle = std::exchange(m_movie_analog_pressed, false);
++  return true;
++}
++
++bool AnalogController::SetMovieInput(const MovieInput& in)
++{
++  m_button_state = in.buttons;
++  for (size_t i = 0; i < m_axis_state.size(); i++)
++    m_axis_state[i] = in.axes[i];
++
++  // Keep the half-axis state consistent, otherwise live input would be ignored after the movie ends because
++  // SetBindState() returns early when the half-axis value is unchanged.
++  SyncHalfAxesFromAxisState();
++
++  // Replays the button press exactly like a live press would, including the queued case.
++  if (in.analog_toggle)
++    PressAnalogButton();
++
++  return true;
++}
++
++void AnalogController::SyncHalfAxesFromAxisState()
++{
++  // Inverse of ControllerHelpers::MergeHalfAxes() with the opposing half set to zero.
++  const auto split = [](u8 axis, bool invert, u8* neg, u8* pos) {
++    const s32 delta = static_cast<s32>(axis) - 127;
++    const u8 magnitude = static_cast<u8>(std::min(std::abs(delta) * 2, 255));
++    u8 n = (delta < 0) ? magnitude : 0;
++    u8 p = (delta > 0) ? magnitude : 0;
++    if (invert)
++      std::swap(n, p);
++    *neg = n;
++    *pos = p;
++  };
++
++  const auto set_pair = [&](Axis axis, HalfAxis neg, HalfAxis pos, bool invert) {
++    split(m_axis_state[static_cast<size_t>(axis)], invert, &m_half_axis_state[static_cast<size_t>(neg)],
++          &m_half_axis_state[static_cast<size_t>(pos)]);
++  };
++
++  set_pair(Axis::LeftX, HalfAxis::LLeft, HalfAxis::LRight, (m_invert_left_stick & 1) != 0);
++  set_pair(Axis::LeftY, HalfAxis::LUp, HalfAxis::LDown, (m_invert_left_stick & 2) != 0);
++  set_pair(Axis::RightX, HalfAxis::RLeft, HalfAxis::RRight, (m_invert_right_stick & 1) != 0);
++  set_pair(Axis::RightY, HalfAxis::RUp, HalfAxis::RDown, (m_invert_right_stick & 2) != 0);
++}
++
+ void AnalogController::ProcessAnalogModeToggle()
+ {
+   if (m_analog_locked)
+diff --git a/src/core/analog_controller.h b/src/core/analog_controller.h
+index 832539a..1f81a59 100644
+--- a/src/core/analog_controller.h
++++ b/src/core/analog_controller.h
+@@ -74,6 +74,8 @@ public:
+   void SetBindState(u32 index, float value) override;
+   u32 GetButtonStateBits() const override;
+   std::optional<u32> GetAnalogInputBytes() const override;
++  bool GetMovieInput(MovieInput* out) override;
++  bool SetMovieInput(const MovieInput& in) override;
+ 
+   void ResetTransferState() override;
+   bool Transfer(const u8 data_in, u8* data_out) override;
+@@ -123,6 +125,8 @@ private:
+ 
+   void SetAnalogMode(bool enabled, bool show_message);
+   void ProcessAnalogModeToggle();
++  void PressAnalogButton();
++  void SyncHalfAxesFromAxisState();
+   void SetMotorState(u32 motor, u8 value);
+   float GetMotorStrength(u32 motor) const;
+   u16 GetExtraButtonMask() const;
+@@ -158,6 +162,7 @@ private:
+   std::array<u8, 6> m_rumble_config{};
+ 
+   bool m_analog_toggle_queued = false;
++  bool m_movie_analog_pressed = false; // pending Analog button press, consumed by GetMovieInput()
+   u8 m_status_byte = 0;
+ 
+   // TODO: Set this with command 0x4D and increase response length in digital mode accordingly
+diff --git a/src/core/controller.h b/src/core/controller.h
+index d05a040..d87b851 100644
+--- a/src/core/controller.h
++++ b/src/core/controller.h
+@@ -84,6 +84,22 @@ public:
+   /// Returns analog input bytes packed as a u32. Values are specific to controller type.
+   virtual std::optional<u32> GetAnalogInputBytes() const;
+ 
++  /// Raw per-frame input state used by input movies (TAS). This is exactly what the console reads from the pad,
++  /// i.e. after sensitivity, deadzone and SOCD processing, so that playback does not depend on host settings.
++  struct MovieInput
++  {
++    u16 buttons = 0xFFFF;                                  ///< Active-low button state.
++    std::array<u8, 4> axes = {0x7F, 0x7F, 0x7F, 0x7F};     ///< LX, LY, RX, RY. Unused by digital pads.
++    bool analog_toggle = false;                            ///< The Analog button was pressed (DualShock only).
++  };
++
++  /// Reads the raw input state for input movies. Consumes the pending analog toggle event, if any.
++  /// Returns false if the controller type does not support input movies.
++  virtual bool GetMovieInput(MovieInput*) { return false; }
++
++  /// Overwrites the raw input state from an input movie. Returns false if unsupported.
++  virtual bool SetMovieInput(const MovieInput&) { return false; }
++
+   /// Loads/refreshes any per-controller settings.
+   virtual void LoadSettings(const SettingsInterface& si, const char* section, bool initial) = 0;
+ 
+diff --git a/src/core/core.vcxproj b/src/core/core.vcxproj
+index 097d0b1..2e406f7 100644
+--- a/src/core/core.vcxproj
++++ b/src/core/core.vcxproj
+@@ -61,6 +61,7 @@
+     <ClCompile Include="gpu_hw.cpp" />
+     <ClCompile Include="hotkeys.cpp" />
+     <ClCompile Include="imgui_overlays.cpp" />
++    <ClCompile Include="input_movie.cpp" />
+     <ClCompile Include="interrupt_controller.cpp" />
+     <ClCompile Include="jogcon.cpp" />
+     <ClCompile Include="justifier.cpp" />
+@@ -158,6 +159,7 @@
+     <ClInclude Include="gte_types.h" />
+     <ClInclude Include="host.h" />
+     <ClInclude Include="imgui_overlays.h" />
++    <ClInclude Include="input_movie.h" />
+     <ClInclude Include="input_types.h" />
+     <ClInclude Include="interrupt_controller.h" />
+     <ClInclude Include="jogcon.h" />
+diff --git a/src/core/core.vcxproj.filters b/src/core/core.vcxproj.filters
+index b8c801c..a839a54 100644
+--- a/src/core/core.vcxproj.filters
++++ b/src/core/core.vcxproj.filters
+@@ -45,6 +45,7 @@
+     <ClCompile Include="pcdrv.cpp" />
+     <ClCompile Include="game_list.cpp" />
+     <ClCompile Include="imgui_overlays.cpp" />
++    <ClCompile Include="input_movie.cpp" />
+     <ClCompile Include="fullscreenui.cpp" />
+     <ClCompile Include="achievements.cpp" />
+     <ClCompile Include="hotkeys.cpp" />
+@@ -133,6 +134,7 @@
+     <ClInclude Include="pcdrv.h" />
+     <ClInclude Include="game_list.h" />
+     <ClInclude Include="imgui_overlays.h" />
++    <ClInclude Include="input_movie.h" />
+     <ClInclude Include="fullscreenui.h" />
+     <ClInclude Include="shader_cache_version.h" />
+     <ClInclude Include="video_shadergen.h" />
+diff --git a/src/core/digital_controller.cpp b/src/core/digital_controller.cpp
+index 925922e..9cee79f 100644
+--- a/src/core/digital_controller.cpp
++++ b/src/core/digital_controller.cpp
+@@ -81,6 +81,18 @@ u32 DigitalController::GetButtonStateBits() const
+   return m_button_state ^ 0xFFFF;
+ }
+ 
++bool DigitalController::GetMovieInput(MovieInput* out)
++{
++  out->buttons = m_button_state;
++  return true;
++}
++
++bool DigitalController::SetMovieInput(const MovieInput& in)
++{
++  m_button_state = in.buttons;
++  return true;
++}
++
+ void DigitalController::ResetTransferState()
+ {
+   m_transfer_state = TransferState::Idle;
+diff --git a/src/core/digital_controller.h b/src/core/digital_controller.h
+index dcca39a..7906d2e 100644
+--- a/src/core/digital_controller.h
++++ b/src/core/digital_controller.h
+@@ -48,6 +48,8 @@ public:
+   float GetBindState(u32 index) const override;
+   void SetBindState(u32 index, float value) override;
+   u32 GetButtonStateBits() const override;
++  bool GetMovieInput(MovieInput* out) override;
++  bool SetMovieInput(const MovieInput& in) override;
+ 
+   void ResetTransferState() override;
+   bool Transfer(const u8 data_in, u8* data_out) override;
+diff --git a/src/core/hotkeys.cpp b/src/core/hotkeys.cpp
+index 5173e3e..abb60b1 100644
+--- a/src/core/hotkeys.cpp
++++ b/src/core/hotkeys.cpp
+@@ -12,6 +12,7 @@
+ #include "gte.h"
+ #include "host.h"
+ #include "imgui_overlays.h"
++#include "input_movie.h"
+ #include "settings.h"
+ #include "spu.h"
+ #include "system.h"
+@@ -51,6 +52,15 @@ void Settings::SetDefaultHotkeyConfig(SettingsInterface& si)
+   si.SetStringValue(Settings::HOTKEYS_SECTION_NAME, "SelectNextSaveStateSlot", "Keyboard/F4");
+ }
+ 
++static void HotkeyReportMovieError(bool success, const Error& error)
++{
++  if (!success)
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Error, "InputMovieError",
++                             fmt::format(TRANSLATE_FS("Hotkeys", "Input movie: {}"), error.GetDescription()));
++  }
++}
++
+ static void HotkeyModifyResolutionScale(s32 increment)
+ {
+   const u32 new_resolution_scale = std::clamp<u32>(
+@@ -250,6 +260,60 @@ static constexpr const HotkeyInfo s_hotkey_list[] = {
+        System::FrameStep();
+    }},
+ 
++  {"MovieRecordFromReset", TRANSLATE_NOOP("Hotkeys", "TAS"), TRANSLATE_NOOP("Hotkeys", "Record Movie From Power-On"),
++   [](InputButtonEvent event) {
++     // Defer because this resets the system.
++     if (event == InputButtonEvent::Released)
++     {
++       Host::RunOnCoreThread([]() {
++         Error error;
++         HotkeyReportMovieError(InputMovie::StartRecording(true, &error), error);
++       });
++     }
++   }},
++
++  {"MovieRecordFromState", TRANSLATE_NOOP("Hotkeys", "TAS"),
++   TRANSLATE_NOOP("Hotkeys", "Record Movie From Current State"),
++   [](InputButtonEvent event) {
++     if (event == InputButtonEvent::Released)
++     {
++       Host::RunOnCoreThread([]() {
++         Error error;
++         HotkeyReportMovieError(InputMovie::StartRecording(false, &error), error);
++       });
++     }
++   }},
++
++  {"MoviePlay", TRANSLATE_NOOP("Hotkeys", "TAS"), TRANSLATE_NOOP("Hotkeys", "Play Movie"),
++   [](InputButtonEvent event) {
++     // Defer because this resets the system or loads a state.
++     if (event == InputButtonEvent::Released)
++     {
++       Host::RunOnCoreThread([]() {
++         Error error;
++         HotkeyReportMovieError(InputMovie::StartPlayback(&error), error);
++       });
++     }
++   }},
++
++  {"MovieStop", TRANSLATE_NOOP("Hotkeys", "TAS"), TRANSLATE_NOOP("Hotkeys", "Stop Movie"),
++   [](InputButtonEvent event) {
++     if (event == InputButtonEvent::Released)
++       Host::RunOnCoreThread([]() { InputMovie::Stop(); });
++   }},
++
++  {"MovieToggleReadOnly", TRANSLATE_NOOP("Hotkeys", "TAS"),
++   TRANSLATE_NOOP("Hotkeys", "Toggle Movie Read-Only / Recording"),
++   [](InputButtonEvent event) {
++     if (event == InputButtonEvent::Released)
++     {
++       Host::RunOnCoreThread([]() {
++         Error error;
++         HotkeyReportMovieError(InputMovie::ToggleReadOnly(&error), error);
++       });
++     }
++   }},
++
+   {"ToggleMediaCapture", TRANSLATE_NOOP("Hotkeys", "System"), TRANSLATE_NOOP("Hotkeys", "Toggle Media Capture"),
+    [](InputButtonEvent event) {
+      if (event == InputButtonEvent::Released)
+diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
+new file mode 100644
+index 0000000..1e0735d
+--- /dev/null
++++ b/src/core/input_movie.cpp
+@@ -0,0 +1,1646 @@
++// SPDX-License-Identifier: CC-BY-NC-ND-4.0
++
++#include "input_movie.h"
++#include "controller.h"
++#include "settings.h"
++#include "system.h"
++#include "types.h"
++
++#include "util/imgui_manager.h"
++#include "util/translation.h"
++
++#include "common/assert.h"
++#include "common/error.h"
++#include "common/file_system.h"
++#include "common/heap_array.h"
++#include "common/log.h"
++#include "common/path.h"
++#include "common/scoped_guard.h"
++
++#include "fmt/format.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <bit>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++LOG_CHANNEL(System);
++
++namespace InputMovie {
++
++namespace {
++
++// ---------------------------------------------------------------------------------------------------------------------
++// File format (little-endian):
++//   FileHeader (64 bytes)
++//   frame_count * popcount(pad_mask) * PadEntry (8 bytes), frame-major, pads in ascending slot order.
++// A movie that starts from a save state has the state stored next to it as "<movie>.sav".
++// ---------------------------------------------------------------------------------------------------------------------
++
++constexpr u32 FILE_MAGIC = 0x4D545344; // "DSTM"
++constexpr u32 FILE_VERSION = 1;
++constexpr u32 FLAG_FROM_STATE = 1u << 0;
++constexpr u32 AUTOSAVE_INTERVAL_FRAMES = 1800;
++constexpr u32 NO_FRAME = std::numeric_limits<u32>::max();
++constexpr const char* OSD_STATUS_KEY = "InputMovieStatus";
++
++struct FileHeader
++{
++  u32 magic;
++  u32 version;
++  u32 flags;
++  u32 start_frame;
++  u32 frame_count;
++  u32 rerecord_count;
++  u32 pad_mask;
++  u32 settings_hash;
++  std::array<u8, NUM_CONTROLLER_AND_CARD_PORTS> pad_types;
++  std::array<char, 24> serial;
++};
++static_assert(sizeof(FileHeader) == 64);
++
++using PadEntry = PadInput;
++static_assert(sizeof(PadEntry) == 8);
++
++constexpr u8 ENTRY_FLAG_ANALOG_TOGGLE = 1u << 0;
++
++struct MovieState
++{
++  Mode mode = Mode::Inactive;
++
++  /// True while this module is itself resetting/loading, so that it ignores its own hooks.
++  bool busy = false;
++
++  u32 flags = 0;
++  u32 start_frame = 1;
++  u32 rerecord_count = 0;
++  u32 settings_hash = 0;
++  u32 pad_mask = 0;
++  u32 pad_count = 0;
++  std::array<u8, NUM_CONTROLLER_AND_CARD_PORTS> pad_types{};
++  std::array<u8, NUM_CONTROLLER_AND_CARD_PORTS> pad_slots{}; ///< Pad slot of each recorded pad.
++
++  /// Frame-major. While recording, the last frame is the provisional input of the frame about to be executed.
++  std::vector<PadEntry> entries;
++
++  /// Frame whose Analog button press has already been applied, so that resuming doesn't toggle twice.
++  u32 toggle_applied_frame = NO_FRAME;
++
++  u32 frames_since_save = 0;
++  std::string path;
++  std::string serial;
++};
++
++MovieState s_state;
++
++// TAS Studio data. Protected by s_mutex wherever the UI thread can observe it (see GetStudioStatus()).
++constexpr u32 MAX_GREENZONE_STATES = 96;
++constexpr u32 DEFAULT_STATE_INTERVAL = 60;
++constexpr u32 TRAILER_MAGIC = 0x58545344; // "DSTX"
++
++struct BranchData
++{
++  u32 frame;
++  std::string text;
++  std::vector<PadEntry> entries;
++};
++
++struct StudioData
++{
++  bool recording_mode = false;
++  bool seek_turbo = true;
++  bool turbo_overridden = false;
++  bool turbo_was_enabled = false;
++  u32 valid_frames = 0;
++  u32 seek_target = NO_FRAME;
++  u32 state_interval = DEFAULT_STATE_INTERVAL;
++  std::map<u32, std::vector<u8>> greenzone; ///< Frame -> full state taken just before that frame runs.
++  std::vector<StudioMarker> markers;
++  std::vector<BranchData> branches;
++};
++
++StudioData s_studio;
++std::mutex s_mutex;
++std::atomic<bool> s_studio_active{false};
++std::atomic<u32> s_revision{0};
++std::atomic<u32> s_cursor{0};
++
++void StudioOnStop();
++void StudioFrameBoundary();
++void StudioResume();
++void StudioStateLoaded();
++
++PadEntry NeutralEntry()
++{
++  PadEntry e = {};
++  e.buttons = 0xFFFF;
++  e.axes = {Controller::AXIS_CENTER, Controller::AXIS_CENTER, Controller::AXIS_CENTER, Controller::AXIS_CENTER};
++  return e;
++}
++
++u32 FrameCount()
++{
++  return s_state.pad_count ? static_cast<u32>(s_state.entries.size() / s_state.pad_count) : 0;
++}
++
++u32 CurrentFrameNumberOrInvalid()
++{
++  const u32 frame_number = System::GetFrameNumber();
++  return (frame_number >= s_state.start_frame) ? (frame_number - s_state.start_frame) : NO_FRAME;
++}
++
++void UpdatePadSlots(MovieState& ms = s_state)
++{
++  ms.pad_count = 0;
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    if (ms.pad_mask & (1u << slot))
++      ms.pad_slots[ms.pad_count++] = static_cast<u8>(slot);
++  }
++}
++
++u32 ComputeSettingsHash()
++{
++  // Only settings that change emulated behaviour (as opposed to presentation).
++  const std::array<u32, 8> values = {
++    static_cast<u32>(g_settings.cpu_overclock_enable), g_settings.cpu_overclock_numerator,
++    g_settings.cpu_overclock_denominator, g_settings.cdrom_read_speedup,
++    g_settings.cdrom_seek_speedup, static_cast<u32>(g_settings.bios_patch_fast_boot),
++    static_cast<u32>(g_settings.multitap_mode), static_cast<u32>(g_settings.gpu_force_video_timing),
++  };
++
++  u32 hash = 2166136261u; // FNV-1a
++  for (const u32 v : values)
++  {
++    for (u32 i = 0; i < 4; i++)
++    {
++      hash ^= (v >> (i * 8)) & 0xFFu;
++      hash *= 16777619u;
++    }
++  }
++  return hash;
++}
++
++/// Reads the current input of all recorded pads into out[pad_count].
++void CaptureInput(PadEntry* out)
++{
++  for (u32 k = 0; k < s_state.pad_count; k++)
++  {
++    PadEntry e = NeutralEntry();
++
++    Controller* const controller = System::GetController(s_state.pad_slots[k]);
++    Controller::MovieInput in;
++    if (controller && controller->GetMovieInput(&in))
++    {
++      e.buttons = in.buttons;
++      e.axes = in.axes;
++      e.flags = in.analog_toggle ? ENTRY_FLAG_ANALOG_TOGGLE : 0;
++    }
++
++    out[k] = e;
++  }
++}
++
++void AppendCapturedFrame()
++{
++  const size_t base = s_state.entries.size();
++  s_state.entries.resize(base + s_state.pad_count);
++  CaptureInput(&s_state.entries[base]);
++}
++
++/// Re-reads input for the last (provisional) frame. Analog presses already recorded for it are kept, because the
++/// press has already taken effect.
++void RecaptureLastFrame()
++{
++  const u32 count = FrameCount();
++  if (count == 0)
++    return;
++
++  PadEntry* entries = &s_state.entries[static_cast<size_t>(count - 1) * s_state.pad_count];
++  std::array<PadEntry, NUM_CONTROLLER_AND_CARD_PORTS> captured;
++  CaptureInput(captured.data());
++  for (u32 k = 0; k < s_state.pad_count; k++)
++  {
++    captured[k].flags |= entries[k].flags;
++    entries[k] = captured[k];
++  }
++}
++
++void TruncateTo(u32 frame_count)
++{
++  s_state.entries.resize(static_cast<size_t>(frame_count) * s_state.pad_count);
++}
++
++void ApplyFrame(u32 frame)
++{
++  DebugAssert(frame < FrameCount());
++
++  const bool apply_toggle = (s_state.toggle_applied_frame != frame);
++  s_state.toggle_applied_frame = frame;
++
++  const PadEntry* entries = &s_state.entries[static_cast<size_t>(frame) * s_state.pad_count];
++  for (u32 k = 0; k < s_state.pad_count; k++)
++  {
++    Controller* const controller = System::GetController(s_state.pad_slots[k]);
++    if (!controller)
++      continue;
++
++    Controller::MovieInput in;
++    in.buttons = entries[k].buttons;
++    in.axes = entries[k].axes;
++    in.analog_toggle = apply_toggle && (entries[k].flags & ENTRY_FLAG_ANALOG_TOGGLE) != 0;
++    controller->SetMovieInput(in);
++  }
++}
++
++/// Discards any pending Analog button press from before the movie started.
++void ClearPendingPresses()
++{
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    Controller* const controller = System::GetController(slot);
++    Controller::MovieInput unused;
++    if (controller)
++      controller->GetMovieInput(&unused);
++  }
++}
++
++void UpdateStatusOSD()
++{
++  if (s_state.mode == Mode::Studio)
++    return;
++
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (s_state.mode == Mode::Recording)
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Persistent, OSD_STATUS_KEY,
++                             fmt::format(TRANSLATE_FS("InputMovie", "REC  frame {}  re-records {}"), frame,
++                                         s_state.rerecord_count));
++  }
++  else if (s_state.mode == Mode::Playing)
++  {
++    Host::AddKeyedOSDMessage(
++      OSDMessageType::Persistent, OSD_STATUS_KEY,
++      fmt::format(TRANSLATE_FS("InputMovie", "PLAY  frame {} / {}"), frame, FrameCount()));
++  }
++}
++
++bool SaveToDisk(Error* error)
++{
++  // The provisional frame of a recording was never executed, so it is not part of the movie.
++  const u32 frame_count = FrameCount() - ((s_state.mode == Mode::Recording && FrameCount() > 0) ? 1 : 0);
++
++  FileHeader header = {};
++  header.magic = FILE_MAGIC;
++  header.version = FILE_VERSION;
++  header.flags = s_state.flags;
++  header.start_frame = s_state.start_frame;
++  header.frame_count = frame_count;
++  header.rerecord_count = s_state.rerecord_count;
++  header.pad_mask = s_state.pad_mask;
++  header.settings_hash = s_state.settings_hash;
++  header.pad_types = s_state.pad_types;
++  std::strncpy(header.serial.data(), s_state.serial.c_str(), header.serial.size() - 1);
++
++  FileSystem::AtomicRenamedFile fp = FileSystem::CreateAtomicRenamedFile(s_state.path, error);
++  if (!fp)
++    return false;
++
++  // TAS Studio keeps markers and branches after the frames. Older readers ignore trailing data.
++  std::vector<u8> trailer;
++  if (s_state.mode == Mode::Studio)
++  {
++    const auto put_u32 = [&trailer](u32 v) {
++      for (u32 i = 0; i < 4; i++)
++        trailer.push_back(static_cast<u8>(v >> (i * 8)));
++    };
++    const auto put_string = [&](const std::string& str) {
++      put_u32(static_cast<u32>(str.size()));
++      trailer.insert(trailer.end(), str.begin(), str.end());
++    };
++
++    put_u32(TRAILER_MAGIC);
++    put_u32(static_cast<u32>(s_studio.markers.size()));
++    for (const StudioMarker& m : s_studio.markers)
++    {
++      put_u32(m.frame);
++      put_string(m.text);
++    }
++    put_u32(static_cast<u32>(s_studio.branches.size()));
++    for (const BranchData& b : s_studio.branches)
++    {
++      put_u32(b.frame);
++      put_string(b.text);
++      put_u32(static_cast<u32>(b.entries.size() / std::max(s_state.pad_count, 1u)));
++      const u8* raw = reinterpret_cast<const u8*>(b.entries.data());
++      trailer.insert(trailer.end(), raw, raw + b.entries.size() * sizeof(PadEntry));
++    }
++  }
++
++  const size_t entry_count = static_cast<size_t>(frame_count) * s_state.pad_count;
++  if (std::fwrite(&header, sizeof(header), 1, fp.get()) != 1 ||
++      (entry_count > 0 && std::fwrite(s_state.entries.data(), sizeof(PadEntry), entry_count, fp.get()) != entry_count) ||
++      (!trailer.empty() && std::fwrite(trailer.data(), 1, trailer.size(), fp.get()) != trailer.size()))
++  {
++    Error::SetErrno(error, "Failed to write movie: ", errno);
++    FileSystem::DiscardAtomicRenamedFile(fp);
++    return false;
++  }
++
++  if (!FileSystem::CommitAtomicRenamedFile(fp, error))
++    return false;
++
++  s_state.frames_since_save = 0;
++  return true;
++}
++
++void StopInternal(bool save, bool announce = true)
++{
++  if (s_state.mode == Mode::Inactive)
++    return;
++
++  const Mode old_mode = s_state.mode;
++  Host::RemoveKeyedOSDMessage(OSD_STATUS_KEY);
++
++  if (old_mode == Mode::Studio)
++    StudioOnStop();
++
++  if (save && (old_mode == Mode::Recording || old_mode == Mode::Studio))
++  {
++    Error error;
++    if (SaveToDisk(&error))
++    {
++      Host::AddKeyedOSDMessage(
++        OSDMessageType::Info, "InputMovieStopped",
++        fmt::format(TRANSLATE_FS("InputMovie", "Movie saved: {} frames, {} re-records."),
++                    (old_mode == Mode::Recording && FrameCount() > 0) ? (FrameCount() - 1) : FrameCount(),
++                    s_state.rerecord_count));
++    }
++    else
++    {
++      ERROR_LOG("Failed to save movie '{}': {}", s_state.path, error.GetDescription());
++      Host::AddKeyedOSDMessage(OSDMessageType::Error, "InputMovieStopped",
++                               fmt::format(TRANSLATE_FS("InputMovie", "Failed to save movie: {}"),
++                                           error.GetDescription()));
++    }
++  }
++  else if (announce)
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieStopped",
++                             TRANSLATE_STR("InputMovie", "Movie stopped."));
++  }
++
++  {
++    std::lock_guard lock(s_mutex);
++    s_studio_active.store(false, std::memory_order_release);
++    s_state = MovieState();
++    s_studio = StudioData();
++  }
++  s_revision.fetch_add(1, std::memory_order_relaxed);
++}
++
++/// Stops the movie because it cannot continue in sync, and tells the user why.
++void Desync(const char* reason)
++{
++  WARNING_LOG("Input movie desync: {}", reason);
++  StopInternal(true);
++  Host::AddKeyedOSDMessage(OSDMessageType::Warning, "InputMovieDesync",
++                           fmt::format(TRANSLATE_FS("InputMovie", "Movie stopped: {}"), reason));
++}
++
++bool CanStart(Error* error)
++{
++  if (!System::IsValid())
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No game is running."));
++    return false;
++  }
++
++  if (g_settings.IsRunaheadEnabled() || g_settings.rewind_enable)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Runahead and rewind must be disabled to use input "
++                                                           "movies. Use save states instead."));
++    return false;
++  }
++
++  return true;
++}
++
++/// Finds the supported controllers. Returns false if there are none.
++bool DetectPads(Error* error)
++{
++  s_state.pad_mask = 0;
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    Controller* const controller = System::GetController(slot);
++    Controller::MovieInput unused;
++    if (controller && controller->GetMovieInput(&unused))
++    {
++      s_state.pad_mask |= (1u << slot);
++      s_state.pad_types[slot] = static_cast<u8>(controller->GetType());
++    }
++  }
++
++  UpdatePadSlots();
++  if (s_state.pad_count == 0)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No supported controller is connected. Input movies "
++                                                           "support digital pads and DualShock/analog pads."));
++    return false;
++  }
++
++  return true;
++}
++
++/// Reads and validates a movie file against the running game and controllers. Does not touch the system.
++bool LoadMovieFile(const std::string& path, MovieState* out, std::vector<StudioMarker>* markers,
++                   std::vector<BranchData>* branches, Error* error)
++{
++  std::optional<DynamicHeapArray<u8>> data = FileSystem::ReadBinaryFile(path.c_str(), error);
++  if (!data.has_value())
++    return false;
++
++  FileHeader header;
++  if (data->size() < sizeof(header))
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Movie file is truncated."));
++    return false;
++  }
++
++  std::memcpy(&header, data->data(), sizeof(header));
++  if (header.magic != FILE_MAGIC || header.version != FILE_VERSION)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Not a valid movie file, or an unsupported version."));
++    return false;
++  }
++
++  const u32 pad_count = static_cast<u32>(std::popcount(header.pad_mask & 0xFFu));
++  const u64 entries_end = sizeof(header) + (static_cast<u64>(header.frame_count) * pad_count * sizeof(PadEntry));
++  if (pad_count == 0 || data->size() < entries_end)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Movie file is corrupted."));
++    return false;
++  }
++
++  header.serial.back() = '\0';
++  if (header.serial.data() != System::GetGameSerial())
++  {
++    Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "This movie was recorded for '{}'."),
++                                        header.serial.data()));
++    return false;
++  }
++
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    if (!(header.pad_mask & (1u << slot)))
++      continue;
++
++    Controller* const controller = System::GetController(slot);
++    if (!controller || static_cast<u8>(controller->GetType()) != header.pad_types[slot])
++    {
++      Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "The controller in port {} does not match the "
++                                                                     "one used by the movie."),
++                                          slot + 1));
++      return false;
++    }
++  }
++
++  const std::string sidecar = path + ".sav";
++  if ((header.flags & FLAG_FROM_STATE) && !FileSystem::FileExists(sidecar.c_str()))
++  {
++    Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "Missing start state '{}'."),
++                                        Path::GetFileName(sidecar)));
++    return false;
++  }
++
++  *out = MovieState();
++  out->path = path;
++  out->serial = header.serial.data();
++  out->flags = header.flags;
++  out->start_frame = header.start_frame;
++  out->rerecord_count = header.rerecord_count;
++  out->settings_hash = header.settings_hash;
++  out->pad_mask = header.pad_mask & 0xFFu;
++  out->pad_types = header.pad_types;
++  UpdatePadSlots(*out);
++
++  out->entries.resize(static_cast<size_t>(header.frame_count) * pad_count);
++  if (!out->entries.empty())
++    std::memcpy(out->entries.data(), data->data() + sizeof(header), out->entries.size() * sizeof(PadEntry));
++
++  // Optional TAS Studio trailer. A damaged trailer only loses markers and branches.
++  markers->clear();
++  branches->clear();
++  size_t pos = static_cast<size_t>(entries_end);
++  const u8* bytes = data->data();
++  const size_t size = data->size();
++  bool ok = (size >= pos + 8);
++  const auto get_u32 = [&](u32* v) {
++    if (pos + 4 > size)
++      return (ok = false);
++    *v = bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (static_cast<u32>(bytes[pos + 3]) << 24);
++    pos += 4;
++    return true;
++  };
++  const auto get_string = [&](std::string* str) {
++    u32 len;
++    if (!get_u32(&len) || len > size - pos)
++      return (ok = false);
++    str->assign(reinterpret_cast<const char*>(bytes + pos), len);
++    pos += len;
++    return true;
++  };
++
++  u32 magic = 0;
++  if (ok && get_u32(&magic) && magic == TRAILER_MAGIC)
++  {
++    u32 count = 0;
++    if (get_u32(&count))
++    {
++      for (u32 i = 0; ok && i < count; i++)
++      {
++        StudioMarker m;
++        if (get_u32(&m.frame) && get_string(&m.text))
++          markers->push_back(std::move(m));
++      }
++    }
++    if (ok && get_u32(&count))
++    {
++      for (u32 i = 0; ok && i < count; i++)
++      {
++        BranchData b;
++        u32 frames = 0;
++        if (get_u32(&b.frame) && get_string(&b.text) && get_u32(&frames))
++        {
++          const size_t bytes_needed = static_cast<size_t>(frames) * pad_count * sizeof(PadEntry);
++          if (bytes_needed > size - pos)
++          {
++            ok = false;
++            break;
++          }
++          b.entries.resize(static_cast<size_t>(frames) * pad_count);
++          if (!b.entries.empty())
++            std::memcpy(b.entries.data(), bytes + pos, bytes_needed);
++          pos += bytes_needed;
++          branches->push_back(std::move(b));
++        }
++      }
++    }
++    if (!ok)
++      WARNING_LOG("Movie '{}' has a damaged marker/branch section, ignoring it.", path);
++  }
++
++  return true;
++}
++
++/// Puts the system at the start of s_state's movie (power-on or its start state). s_state must be filled in.
++bool EnterStartState(Error* error)
++{
++  s_state.busy = true;
++  ScopedGuard busy_guard([]() { s_state.busy = false; });
++
++  if (s_state.flags & FLAG_FROM_STATE)
++  {
++    const std::string sidecar = s_state.path + ".sav";
++    System::FlushSaveStates();
++    Error load_error;
++    if (!System::LoadState(sidecar.c_str(), &load_error, false, true).value_or(false))
++    {
++      Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "Failed to load start state: {}"),
++                                          load_error.GetDescription()));
++      return false;
++    }
++  }
++  else
++  {
++    System::ResetSystem();
++  }
++
++  if (System::GetFrameNumber() != s_state.start_frame)
++  {
++    WARNING_LOG("Movie start frame {} does not match the system frame {}", s_state.start_frame,
++                System::GetFrameNumber());
++    s_state.start_frame = System::GetFrameNumber();
++  }
++
++  if (s_state.settings_hash != ComputeSettingsHash())
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Warning, "InputMovieSettings",
++                             TRANSLATE_STR("InputMovie", "Emulation settings differ from the recording (overclock, "
++                                                         "CD speed, fast boot, multitap or video timing). The movie "
++                                                         "may desync."));
++  }
++
++  return true;
++}
++
++} // namespace
++
++Mode GetMode()
++{
++  return s_state.mode;
++}
++
++u32 GetFrameIndex()
++{
++  return (s_state.mode != Mode::Inactive) ? CurrentFrameNumberOrInvalid() : 0;
++}
++
++u32 GetFrameCount()
++{
++  return FrameCount();
++}
++
++u32 GetRerecordCount()
++{
++  return s_state.rerecord_count;
++}
++
++std::string GetMoviePath()
++{
++  const std::string& serial = System::GetGameSerial();
++  return Path::Combine(Path::Combine(EmuFolders::DataRoot, "movies"),
++                       fmt::format("{}.dstm", serial.empty() ? "unknown" : Path::SanitizeFileName(serial)));
++}
++
++bool StartRecording(bool from_reset, Error* error)
++{
++  if (!CanStart(error))
++    return false;
++
++  StopInternal(true);
++
++  s_state = MovieState();
++  if (!DetectPads(error))
++  {
++    s_state = MovieState();
++    return false;
++  }
++
++  s_state.path = GetMoviePath();
++  s_state.serial = System::GetGameSerial();
++  s_state.settings_hash = ComputeSettingsHash();
++
++  const std::string movie_directory(Path::GetDirectory(s_state.path));
++  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), false, error))
++  {
++    s_state = MovieState();
++    return false;
++  }
++
++  // Keep the previous movie around, it is easy to start a recording by accident.
++  if (FileSystem::FileExists(s_state.path.c_str()))
++    FileSystem::RenamePath(s_state.path.c_str(), Path::ReplaceExtension(s_state.path, "bak").c_str());
++
++  s_state.busy = true;
++  ScopedGuard busy_guard([]() { s_state.busy = false; });
++
++  ClearPendingPresses();
++
++  if (from_reset)
++  {
++    System::ResetSystem();
++  }
++  else
++  {
++    s_state.flags |= FLAG_FROM_STATE;
++    if (!System::SaveState(s_state.path + ".sav", error, true, false))
++    {
++      s_state = MovieState();
++      return false;
++    }
++  }
++
++  s_state.start_frame = System::GetFrameNumber();
++  s_state.mode = Mode::Recording;
++  AppendCapturedFrame();
++
++  // Start paused so that the first inputs are deliberate.
++  System::PauseSystem(true);
++
++  Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieStarted",
++                           from_reset ? TRANSLATE_STR("InputMovie", "Recording movie from power-on.") :
++                                        TRANSLATE_STR("InputMovie", "Recording movie from the current state."));
++  UpdateStatusOSD();
++  return true;
++}
++
++bool StartPlayback(Error* error)
++{
++  if (!CanStart(error))
++    return false;
++
++  MovieState loaded;
++  std::vector<StudioMarker> markers;
++  std::vector<BranchData> branches;
++  if (!LoadMovieFile(GetMoviePath(), &loaded, &markers, &branches, error))
++    return false;
++
++  StopInternal(true);
++
++  s_state = std::move(loaded);
++  if (!EnterStartState(error))
++  {
++    s_state = MovieState();
++    return false;
++  }
++
++  s_state.mode = Mode::Playing;
++  if (FrameCount() == 0)
++  {
++    StopInternal(false);
++    return true;
++  }
++
++  ApplyFrame(0);
++
++  Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieStarted",
++                           TRANSLATE_STR("InputMovie", "Playing movie (read-only)."));
++  UpdateStatusOSD();
++  return true;
++}
++
++void Stop()
++{
++  StopInternal(true);
++}
++
++bool ToggleReadOnly(Error* error)
++{
++  if (s_state.mode == Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Use the Recording mode checkbox in TAS Studio."));
++    return false;
++  }
++
++  const u32 frame = CurrentFrameNumberOrInvalid();
++
++  if (s_state.mode == Mode::Playing)
++  {
++    if (frame == NO_FRAME || frame > FrameCount())
++    {
++      Error::SetStringView(error, TRANSLATE_SV("InputMovie", "Current frame is outside the movie."));
++      return false;
++    }
++
++    // Everything from this frame on is replaced by the new input. An Analog press recorded for this frame has already
++    // taken effect, so it has to be kept.
++    std::array<u8, NUM_CONTROLLER_AND_CARD_PORTS> kept_flags = {};
++    if (frame < FrameCount())
++    {
++      for (u32 k = 0; k < s_state.pad_count; k++)
++        kept_flags[k] = s_state.entries[static_cast<size_t>(frame) * s_state.pad_count + k].flags;
++    }
++
++    TruncateTo(frame);
++    AppendCapturedFrame();
++    for (u32 k = 0; k < s_state.pad_count; k++)
++      s_state.entries[static_cast<size_t>(frame) * s_state.pad_count + k].flags |= kept_flags[k];
++
++    s_state.toggle_applied_frame = frame;
++    s_state.rerecord_count++;
++    s_state.mode = Mode::Recording;
++
++    Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieStarted",
++                             TRANSLATE_STR("InputMovie", "Recording (read-write)."));
++  }
++  else if (s_state.mode == Mode::Recording)
++  {
++    Error save_error;
++    if (!SaveToDisk(&save_error))
++      WARNING_LOG("Failed to save movie: {}", save_error.GetDescription());
++
++    s_state.mode = Mode::Playing;
++    s_state.toggle_applied_frame = frame;
++
++    Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieStarted",
++                             TRANSLATE_STR("InputMovie", "Playing movie (read-only)."));
++  }
++  else
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No movie is active."));
++    return false;
++  }
++
++  UpdateStatusOSD();
++  return true;
++}
++
++void OnFrameBoundary()
++{
++  if (s_state.mode == Mode::Inactive || s_state.busy)
++    return;
++
++  if (g_settings.IsRunaheadEnabled())
++  {
++    Desync(TRANSLATE("InputMovie", "runahead is not supported."));
++    return;
++  }
++
++  if (s_state.mode == Mode::Studio)
++  {
++    StudioFrameBoundary();
++    return;
++  }
++
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++  {
++    Desync(TRANSLATE("InputMovie", "frame counter went before the start of the movie."));
++    return;
++  }
++
++  const u32 count = FrameCount();
++  if (s_state.mode == Mode::Recording)
++  {
++    if (frame == count)
++    {
++      AppendCapturedFrame();
++    }
++    else if (frame + 1 == count)
++    {
++      // Boundary reached again without advancing, e.g. a state was just loaded.
++      RecaptureLastFrame();
++    }
++    else if (frame < count)
++    {
++      TruncateTo(frame);
++      AppendCapturedFrame();
++    }
++    else
++    {
++      Desync(TRANSLATE("InputMovie", "frame counter is ahead of the recording."));
++      return;
++    }
++
++    if (++s_state.frames_since_save >= AUTOSAVE_INTERVAL_FRAMES)
++    {
++      Error error;
++      if (!SaveToDisk(&error))
++        WARNING_LOG("Movie autosave failed: {}", error.GetDescription());
++    }
++  }
++  else
++  {
++    if (frame >= count)
++    {
++      StopInternal(false, false);
++      Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieFinished",
++                               TRANSLATE_STR("InputMovie", "Movie finished."));
++      System::PauseSystem(true);
++      return;
++    }
++
++    ApplyFrame(frame);
++  }
++
++  UpdateStatusOSD();
++}
++
++void OnResume()
++{
++  if (s_state.mode == Mode::Inactive || s_state.busy)
++    return;
++
++  if (s_state.mode == Mode::Studio)
++  {
++    StudioResume();
++    return;
++  }
++
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++    return;
++
++  if (s_state.mode == Mode::Recording)
++  {
++    // Keys may have been pressed while paused. Nothing has executed since the frame boundary, so the pending frame can
++    // still change.
++    if (frame + 1 == FrameCount())
++      RecaptureLastFrame();
++  }
++  else if (frame < FrameCount())
++  {
++    // Undo any live input that arrived while paused.
++    ApplyFrame(frame);
++  }
++}
++
++void OnStateLoaded()
++{
++  if (s_state.mode == Mode::Inactive || s_state.busy)
++    return;
++
++  if (s_state.mode == Mode::Studio)
++  {
++    StudioStateLoaded();
++    return;
++  }
++
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++  {
++    Desync(TRANSLATE("InputMovie", "the loaded state is from before the start of the movie."));
++    return;
++  }
++
++  const u32 count = FrameCount();
++  if (s_state.mode == Mode::Recording)
++  {
++    if (frame >= count)
++    {
++      Desync(TRANSLATE("InputMovie", "the loaded state is beyond the end of the recording."));
++      return;
++    }
++
++    // Re-record from here.
++    TruncateTo(frame);
++    AppendCapturedFrame();
++    s_state.rerecord_count++;
++  }
++  else
++  {
++    if (frame >= count)
++    {
++      StopInternal(false, false);
++      Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieFinished",
++                               TRANSLATE_STR("InputMovie", "Movie finished."));
++      return;
++    }
++
++    // The state was saved after this frame's Analog press had been applied.
++    s_state.toggle_applied_frame = frame;
++    ApplyFrame(frame);
++  }
++
++  UpdateStatusOSD();
++}
++
++void OnSystemReset()
++{
++  if (s_state.mode == Mode::Inactive || s_state.busy)
++    return;
++
++  StopInternal(true);
++}
++
++void OnSystemShutdown()
++{
++  StopInternal(true);
++}
++
++
++// =====================================================================================================================
++// TAS Studio
++// =====================================================================================================================
++
++namespace {
++
++void Touch()
++{
++  s_revision.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool PlaybackSemantics()
++{
++  // While seeking, frames must replay the movie even in recording mode, otherwise they would be overwritten.
++  return !s_studio.recording_mode || s_studio.seek_target != NO_FRAME;
++}
++
++void NeutralizePads()
++{
++  for (u32 k = 0; k < s_state.pad_count; k++)
++  {
++    Controller* const controller = System::GetController(s_state.pad_slots[k]);
++    if (!controller)
++      continue;
++
++    Controller::MovieInput unused;
++    controller->GetMovieInput(&unused); // drop a pending Analog press
++    controller->SetMovieInput(Controller::MovieInput{});
++  }
++}
++
++/// Everything after `frame` has to be emulated again.
++void InvalidateAfterLocked(u32 frame)
++{
++  s_studio.greenzone.erase(s_studio.greenzone.upper_bound(frame), s_studio.greenzone.end());
++  s_studio.valid_frames = std::min(s_studio.valid_frames, frame);
++}
++
++void CaptureStateAt(u32 frame)
++{
++  {
++    std::lock_guard lock(s_mutex);
++    if (s_studio.greenzone.contains(frame))
++      return;
++  }
++
++  std::vector<u8> data;
++  Error error;
++  if (!System::SaveStateToMemory(&data, &error))
++  {
++    WARNING_LOG("TAS Studio: failed to cache state at frame {}: {}", frame, error.GetDescription());
++    return;
++  }
++
++  std::lock_guard lock(s_mutex);
++  s_studio.greenzone[frame] = std::move(data);
++
++  // Over budget: keep every second state and double the interval, so the cache stays evenly spread.
++  while (s_studio.greenzone.size() > MAX_GREENZONE_STATES)
++  {
++    u32 n = 0;
++    for (auto it = s_studio.greenzone.begin(); it != s_studio.greenzone.end();)
++      it = (n++ % 2 == 1) ? s_studio.greenzone.erase(it) : std::next(it);
++    s_studio.state_interval *= 2;
++  }
++}
++
++/// Recording mode: the live input becomes the input of `frame`.
++void RecordLiveInto(u32 frame)
++{
++  std::array<PadEntry, NUM_CONTROLLER_AND_CARD_PORTS> live;
++  CaptureInput(live.data());
++
++  std::lock_guard lock(s_mutex);
++
++  // Fill any gap with neutral frames (should not happen, but never leave the movie shorter than the cursor).
++  while (FrameCount() < frame)
++  {
++    const size_t base = s_state.entries.size();
++    s_state.entries.resize(base + s_state.pad_count, NeutralEntry());
++  }
++
++  if (FrameCount() == frame)
++  {
++    s_state.entries.insert(s_state.entries.end(), live.begin(), live.begin() + s_state.pad_count);
++    Touch();
++    return;
++  }
++
++  PadEntry* entries = &s_state.entries[static_cast<size_t>(frame) * s_state.pad_count];
++  bool changed = false;
++  for (u32 k = 0; k < s_state.pad_count; k++)
++  {
++    live[k].flags |= entries[k].flags; // an Analog press that already took effect has to stay
++    changed |= (std::memcmp(&live[k], &entries[k], sizeof(PadEntry)) != 0);
++    entries[k] = live[k];
++  }
++
++  if (changed)
++  {
++    InvalidateAfterLocked(frame);
++    Touch();
++  }
++}
++
++void FinishSeek()
++{
++  s_studio.seek_target = NO_FRAME;
++  if (s_studio.turbo_overridden)
++  {
++    System::SetTurboEnabled(s_studio.turbo_was_enabled);
++    s_studio.turbo_overridden = false;
++  }
++
++  if (s_studio.recording_mode)
++    NeutralizePads();
++
++  System::PauseSystem(true);
++  Touch();
++}
++
++void StudioOnStop()
++{
++  if (s_studio.turbo_overridden)
++  {
++    System::SetTurboEnabled(s_studio.turbo_was_enabled);
++    s_studio.turbo_overridden = false;
++  }
++}
++
++void StudioFrameBoundary()
++{
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++  {
++    Desync(TRANSLATE("InputMovie", "frame counter went before the start of the project."));
++    return;
++  }
++
++  s_cursor.store(frame, std::memory_order_relaxed);
++
++  bool at_end = false;
++  if (PlaybackSemantics())
++  {
++    if (frame < FrameCount())
++      ApplyFrame(frame);
++    else
++      at_end = true;
++  }
++  else
++  {
++    RecordLiveInto(frame);
++  }
++
++  {
++    std::lock_guard lock(s_mutex);
++    s_studio.valid_frames = std::max(s_studio.valid_frames, frame);
++    Touch();
++  }
++
++  if (s_studio.state_interval > 0 && (frame % s_studio.state_interval) == 0)
++    CaptureStateAt(frame);
++
++  if (s_studio.seek_target != NO_FRAME && frame >= s_studio.seek_target)
++  {
++    FinishSeek();
++  }
++  else if (at_end)
++  {
++    s_studio.seek_target = NO_FRAME;
++    Host::AddKeyedOSDMessage(OSDMessageType::Info, "InputMovieFinished",
++                             TRANSLATE_STR("InputMovie", "End of the movie. Enable recording mode to add frames."));
++    FinishSeek();
++  }
++}
++
++void StudioResume()
++{
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++    return;
++
++  s_cursor.store(frame, std::memory_order_relaxed);
++  if (PlaybackSemantics())
++  {
++    if (frame < FrameCount())
++      ApplyFrame(frame);
++  }
++  else
++  {
++    RecordLiveInto(frame); // keys may have been pressed while paused
++  }
++}
++
++void StudioStateLoaded()
++{
++  const u32 frame = CurrentFrameNumberOrInvalid();
++  if (frame == NO_FRAME)
++  {
++    Desync(TRANSLATE("InputMovie", "the loaded state is from before the start of the project."));
++    return;
++  }
++
++  s_cursor.store(frame, std::memory_order_relaxed);
++
++  // The cached states were taken after this frame's Analog press had been applied.
++  s_state.toggle_applied_frame = frame;
++  if (PlaybackSemantics())
++  {
++    if (frame < FrameCount())
++      ApplyFrame(frame);
++  }
++  else
++  {
++    NeutralizePads();
++  }
++  Touch();
++}
++
++/// Common tail of StudioNew()/StudioOpen(): the movie is in s_state, the system is at its start.
++void EnterStudio(bool recording_mode)
++{
++  {
++    std::lock_guard lock(s_mutex);
++    s_state.mode = Mode::Studio;
++    s_studio.recording_mode = recording_mode;
++    s_studio.valid_frames = 0;
++    s_studio.seek_target = NO_FRAME;
++    s_studio.state_interval = DEFAULT_STATE_INTERVAL;
++    s_studio.greenzone.clear();
++    s_state.toggle_applied_frame = NO_FRAME;
++    s_cursor.store(0, std::memory_order_relaxed);
++    s_studio_active.store(true, std::memory_order_release);
++  }
++
++  NeutralizePads();
++  if (recording_mode)
++    RecordLiveInto(0);
++  else if (FrameCount() > 0)
++    ApplyFrame(0);
++
++  CaptureStateAt(0);
++  System::PauseSystem(true);
++  Touch();
++}
++
++} // namespace
++
++StudioStatus GetStudioStatus()
++{
++  StudioStatus st;
++  if (!s_studio_active.load(std::memory_order_acquire))
++    return st;
++
++  std::lock_guard lock(s_mutex);
++  if (s_state.mode != Mode::Studio)
++    return st;
++
++  st.active = true;
++  st.recording_mode = s_studio.recording_mode;
++  st.seeking = (s_studio.seek_target != NO_FRAME);
++  st.current_frame = s_cursor.load(std::memory_order_relaxed);
++  st.frame_count = FrameCount();
++  st.valid_frames = s_studio.valid_frames;
++  st.state_count = static_cast<u32>(s_studio.greenzone.size());
++  st.pad_count = s_state.pad_count;
++  st.pad_slots = s_state.pad_slots;
++  st.pad_types = s_state.pad_types;
++  st.revision = s_revision.load(std::memory_order_relaxed);
++  return st;
++}
++
++bool GetStudioFrame(u32 frame, u32 pad_index, PadInput* out)
++{
++  if (!s_studio_active.load(std::memory_order_acquire))
++    return false;
++
++  std::lock_guard lock(s_mutex);
++  if (s_state.mode != Mode::Studio || pad_index >= s_state.pad_count || frame >= FrameCount())
++    return false;
++
++  *out = s_state.entries[static_cast<size_t>(frame) * s_state.pad_count + pad_index];
++  return true;
++}
++
++std::vector<StudioMarker> GetStudioMarkers()
++{
++  std::lock_guard lock(s_mutex);
++  return s_studio_active.load() ? s_studio.markers : std::vector<StudioMarker>();
++}
++
++std::vector<StudioMarker> GetStudioBranches()
++{
++  std::lock_guard lock(s_mutex);
++  std::vector<StudioMarker> list;
++  if (s_studio_active.load())
++  {
++    for (const BranchData& b : s_studio.branches)
++      list.push_back({b.frame, b.text});
++  }
++  return list;
++}
++
++bool StudioNew(bool from_reset, Error* error)
++{
++  if (!CanStart(error))
++    return false;
++
++  StopInternal(true);
++
++  s_state = MovieState();
++  s_studio = StudioData();
++  if (!DetectPads(error))
++  {
++    s_state = MovieState();
++    return false;
++  }
++
++  s_state.path = GetMoviePath();
++  s_state.serial = System::GetGameSerial();
++  s_state.settings_hash = ComputeSettingsHash();
++
++  const std::string movie_directory(Path::GetDirectory(s_state.path));
++  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), false, error))
++  {
++    s_state = MovieState();
++    return false;
++  }
++
++  if (FileSystem::FileExists(s_state.path.c_str()))
++    FileSystem::RenamePath(s_state.path.c_str(), Path::ReplaceExtension(s_state.path, "bak").c_str());
++
++  s_state.busy = true;
++  ScopedGuard busy_guard([]() { s_state.busy = false; });
++  ClearPendingPresses();
++
++  if (from_reset)
++  {
++    System::ResetSystem();
++    s_studio.markers.push_back({0, TRANSLATE_STR("InputMovie", "Power on")});
++  }
++  else
++  {
++    s_state.flags |= FLAG_FROM_STATE;
++    if (!System::SaveState(s_state.path + ".sav", error, true, false))
++    {
++      s_state = MovieState();
++      s_studio = StudioData();
++      return false;
++    }
++  }
++
++  s_state.start_frame = System::GetFrameNumber();
++  EnterStudio(true);
++  return true;
++}
++
++bool StudioOpen(Error* error)
++{
++  if (!CanStart(error))
++    return false;
++
++  MovieState loaded;
++  std::vector<StudioMarker> markers;
++  std::vector<BranchData> branches;
++  if (!LoadMovieFile(GetMoviePath(), &loaded, &markers, &branches, error))
++    return false;
++
++  StopInternal(true);
++
++  s_state = std::move(loaded);
++  s_studio = StudioData();
++  s_studio.markers = std::move(markers);
++  s_studio.branches = std::move(branches);
++  if (!EnterStartState(error))
++  {
++    s_state = MovieState();
++    s_studio = StudioData();
++    return false;
++  }
++
++  s_state.busy = true;
++  ScopedGuard busy_guard([]() { s_state.busy = false; });
++  EnterStudio(false);
++  return true;
++}
++
++bool StudioSave(Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  return SaveToDisk(error);
++}
++
++void StudioClose(bool save)
++{
++  if (s_state.mode == Mode::Studio)
++    StopInternal(save);
++}
++
++void StudioSetFrame(u32 frame, u32 pad_index, const PadInput& input)
++{
++  if (s_state.mode != Mode::Studio)
++    return;
++
++  {
++    std::lock_guard lock(s_mutex);
++    if (pad_index >= s_state.pad_count || frame >= FrameCount())
++      return;
++
++    PadEntry& entry = s_state.entries[static_cast<size_t>(frame) * s_state.pad_count + pad_index];
++    PadEntry updated = input;
++    updated.flags = entry.flags;
++    updated.reserved = 0;
++    if (std::memcmp(&updated, &entry, sizeof(PadEntry)) == 0)
++      return;
++
++    entry = updated;
++    InvalidateAfterLocked(frame);
++    Touch();
++  }
++
++  const u32 cursor = s_cursor.load(std::memory_order_relaxed);
++  if (frame < cursor)
++    StudioSeek(frame, nullptr); // the emulator is ahead of the edit
++  else if (frame == cursor && s_studio.recording_mode && s_studio.seek_target == NO_FRAME)
++    ApplyFrame(frame); // so that recording the live input does not undo the edit
++}
++
++void StudioInsertFrames(u32 frame, u32 count)
++{
++  if (s_state.mode != Mode::Studio || count == 0)
++    return;
++
++  {
++    std::lock_guard lock(s_mutex);
++    frame = std::min(frame, FrameCount());
++    s_state.entries.insert(s_state.entries.begin() + static_cast<size_t>(frame) * s_state.pad_count,
++                           static_cast<size_t>(count) * s_state.pad_count, NeutralEntry());
++
++    for (StudioMarker& m : s_studio.markers)
++      m.frame += (m.frame >= frame) ? count : 0;
++
++    InvalidateAfterLocked(frame);
++    Touch();
++  }
++
++  if (s_cursor.load(std::memory_order_relaxed) > frame)
++    StudioSeek(frame, nullptr);
++}
++
++void StudioDeleteFrames(u32 frame, u32 count)
++{
++  if (s_state.mode != Mode::Studio || count == 0)
++    return;
++
++  {
++    std::lock_guard lock(s_mutex);
++    const u32 total = FrameCount();
++    if (frame >= total)
++      return;
++
++    count = std::min(count, total - frame);
++    const auto first = s_state.entries.begin() + static_cast<size_t>(frame) * s_state.pad_count;
++    s_state.entries.erase(first, first + static_cast<size_t>(count) * s_state.pad_count);
++
++    std::erase_if(s_studio.markers, [&](const StudioMarker& m) { return m.frame >= frame && m.frame < frame + count; });
++    for (StudioMarker& m : s_studio.markers)
++      m.frame -= (m.frame >= frame + count) ? count : 0;
++
++    InvalidateAfterLocked(frame);
++    Touch();
++  }
++
++  if (s_cursor.load(std::memory_order_relaxed) > frame)
++    StudioSeek(frame, nullptr);
++}
++
++void StudioSetRecordingMode(bool enabled)
++{
++  if (s_state.mode != Mode::Studio || s_studio.recording_mode == enabled)
++    return;
++
++  {
++    std::lock_guard lock(s_mutex);
++    s_studio.recording_mode = enabled;
++    Touch();
++  }
++
++  // Live input starts from a clean slate, otherwise the last played frame's buttons would stick.
++  if (enabled && s_studio.seek_target == NO_FRAME)
++    NeutralizePads();
++}
++
++void StudioSetSeekTurbo(bool enabled)
++{
++  s_studio.seek_turbo = enabled;
++}
++
++bool StudioSeek(u32 target, Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  const u32 current = CurrentFrameNumberOrInvalid();
++  const u32 count = FrameCount();
++  target = std::min(target, count);
++
++  const std::vector<u8>* state = nullptr;
++  u32 state_frame = 0;
++  std::vector<u8> state_copy;
++  bool can_continue = false;
++  {
++    std::lock_guard lock(s_mutex);
++    auto it = s_studio.greenzone.upper_bound(target);
++    if (it != s_studio.greenzone.begin())
++    {
++      --it;
++      state_frame = it->first;
++      state = &it->second;
++    }
++
++    // The running emulator is a valid starting point if it is before the target and consistent with the movie.
++    can_continue = (current != NO_FRAME && current <= target && current <= s_studio.valid_frames &&
++                    (!state || current >= state_frame));
++    if (!can_continue && state)
++      state_copy = *state; // loading can invalidate the cache, so work on a copy
++  }
++
++  s_studio.seek_target = target;
++  if (!can_continue)
++  {
++    if (state_copy.empty())
++    {
++      s_studio.seek_target = NO_FRAME;
++      Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No cached state to seek from."));
++      return false;
++    }
++
++    Error load_error;
++    if (!System::LoadStateFromMemory(state_copy, &load_error))
++    {
++      s_studio.seek_target = NO_FRAME;
++      Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "Failed to load cached state: {}"),
++                                          load_error.GetDescription()));
++      return false;
++    }
++  }
++
++  if (CurrentFrameNumberOrInvalid() >= target)
++  {
++    FinishSeek();
++    return true;
++  }
++
++  if (s_studio.seek_turbo)
++  {
++    if (!s_studio.turbo_overridden)
++    {
++      s_studio.turbo_was_enabled = System::IsTurboEnabled();
++      s_studio.turbo_overridden = true;
++    }
++    System::SetTurboEnabled(true);
++  }
++
++  Touch();
++  System::PauseSystem(false);
++  return true;
++}
++
++void StudioSetMarker(u32 frame, const std::string& text)
++{
++  if (s_state.mode != Mode::Studio)
++    return;
++
++  std::lock_guard lock(s_mutex);
++  std::erase_if(s_studio.markers, [frame](const StudioMarker& m) { return m.frame == frame; });
++  if (!text.empty())
++    s_studio.markers.push_back({frame, text});
++
++  std::ranges::sort(s_studio.markers, {}, &StudioMarker::frame);
++  Touch();
++}
++
++bool StudioAddBranch(const std::string& text)
++{
++  if (s_state.mode != Mode::Studio)
++    return false;
++
++  std::lock_guard lock(s_mutex);
++  s_studio.branches.push_back({s_cursor.load(std::memory_order_relaxed), text, s_state.entries});
++  Touch();
++  return true;
++}
++
++bool StudioLoadBranch(u32 index, Error* error)
++{
++  u32 target;
++  {
++    std::lock_guard lock(s_mutex);
++    if (s_state.mode != Mode::Studio || index >= s_studio.branches.size())
++    {
++      Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No such branch."));
++      return false;
++    }
++
++    const BranchData& branch = s_studio.branches[index];
++
++    // Frames before the first difference keep their cached states.
++    const size_t common = std::min(branch.entries.size(), s_state.entries.size());
++    size_t first_diff = 0;
++    while (first_diff < common && std::memcmp(&branch.entries[first_diff], &s_state.entries[first_diff],
++                                              sizeof(PadEntry)) == 0)
++    {
++      first_diff++;
++    }
++
++    s_state.entries = branch.entries;
++    InvalidateAfterLocked(static_cast<u32>(first_diff / std::max(s_state.pad_count, 1u)));
++    target = branch.frame;
++    Touch();
++  }
++
++  return StudioSeek(target, error);
++}
++
++void StudioRemoveBranch(u32 index)
++{
++  std::lock_guard lock(s_mutex);
++  if (s_state.mode == Mode::Studio && index < s_studio.branches.size())
++  {
++    s_studio.branches.erase(s_studio.branches.begin() + index);
++    Touch();
++  }
++}
++
++} // namespace InputMovie
+diff --git a/src/core/input_movie.h b/src/core/input_movie.h
+new file mode 100644
+index 0000000..ac3cc7e
+--- /dev/null
++++ b/src/core/input_movie.h
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: CC-BY-NC-ND-4.0
++
++#pragma once
++
++#include "types.h"
++
++#include <array>
++#include <string>
++#include <vector>
++
++class Error;
++
++/// TAS support: records and replays raw controller input, one entry per emulated frame.
++///
++/// Threading: everything here must be called on the core thread.
++namespace InputMovie {
++
++enum class Mode : u8
++{
++  Inactive,
++  Recording,
++  Playing,
++  Studio, ///< TAS Studio: editable piano roll with seeking, see below.
++};
++
++/// Raw input of one pad for one frame.
++struct PadInput
++{
++  u16 buttons;          ///< Active-low, as the console reads it.
++  std::array<u8, 4> axes; ///< LX, LY, RX, RY.
++  u8 flags;             ///< Bit 0: Analog button pressed.
++  u8 reserved;
++};
++
++Mode GetMode();
++inline bool IsActive()
++{
++  return GetMode() != Mode::Inactive;
++}
++
++/// Zero-based index of the frame that is about to be executed.
++u32 GetFrameIndex();
++u32 GetFrameCount();
++u32 GetRerecordCount();
++
++/// Path of the movie file for the running game (<DataRoot>/movies/<serial>.dstm).
++std::string GetMoviePath();
++
++/// Starts recording a new movie, replacing (and backing up) any existing one for this game.
++/// With from_reset the system is reset and the movie starts at power-on; otherwise the current state is saved next to
++/// the movie file and the movie starts from there.
++bool StartRecording(bool from_reset, Error* error);
++
++/// Starts playing back the movie for the running game, in read-only mode.
++bool StartPlayback(Error* error);
++
++/// Stops recording/playback. Recorded movies are written to disk.
++void Stop();
++
++/// Switches between read-only playback and read-write recording at the current frame. Switching to recording discards
++/// the rest of the movie and counts as a re-record.
++bool ToggleReadOnly(Error* error);
++
++// ---- Hooks called by System. All are no-ops while no movie is active. ----
++
++/// Called at the end of every emulated frame, after input has been polled.
++void OnFrameBoundary();
++
++/// Called when emulation resumes from pause (including frame advance).
++void OnResume();
++
++/// Called after a save state (or rewind state) has been loaded.
++void OnStateLoaded();
++
++/// Called when the system is reset by something other than this module.
++void OnSystemReset();
++
++/// Called before the system is destroyed.
++void OnSystemShutdown();
++
++// ---------------------------------------------------------------------------------------------------------------------
++// TAS Studio
++//
++// An editable movie ("piano roll"). The emulator can be moved to any frame: the nearest cached state is loaded and the
++// frames in between are replayed. Editing a frame invalidates everything after it. All functions that change anything
++// must be called on the core thread; GetStudioStatus() and the Get*() accessors may be called from any thread.
++// ---------------------------------------------------------------------------------------------------------------------
++
++struct StudioStatus
++{
++  bool active = false;
++  bool recording_mode = false; ///< Live input overwrites the movie as frames advance.
++  bool seeking = false;
++  u32 current_frame = 0;       ///< Frame about to be executed.
++  u32 frame_count = 0;
++  u32 valid_frames = 0;        ///< Frames [0, valid_frames) have been emulated with their current input ("green zone").
++  u32 state_count = 0;
++  u32 pad_count = 0;
++  std::array<u8, 8> pad_slots = {};
++  std::array<u8, 8> pad_types = {};
++  u32 revision = 0;            ///< Changes whenever anything shown by the UI changed.
++};
++
++struct StudioMarker
++{
++  u32 frame;
++  std::string text;
++};
++
++StudioStatus GetStudioStatus();
++bool GetStudioFrame(u32 frame, u32 pad_index, PadInput* out);
++std::vector<StudioMarker> GetStudioMarkers();
++std::vector<StudioMarker> GetStudioBranches(); ///< frame = frame the branch was taken at.
++
++/// Creates a new project (movie) for the running game, or opens the existing one. The emulator is left paused.
++bool StudioNew(bool from_reset, Error* error);
++bool StudioOpen(Error* error);
++bool StudioSave(Error* error);
++void StudioClose(bool save);
++
++void StudioSetFrame(u32 frame, u32 pad_index, const PadInput& input);
++void StudioInsertFrames(u32 frame, u32 count);
++void StudioDeleteFrames(u32 frame, u32 count);
++void StudioSetRecordingMode(bool enabled);
++void StudioSetSeekTurbo(bool enabled);
++
++/// Moves the emulator to the given frame and pauses there.
++bool StudioSeek(u32 frame, Error* error);
++
++void StudioSetMarker(u32 frame, const std::string& text); ///< Empty text removes the marker.
++bool StudioAddBranch(const std::string& text);
++bool StudioLoadBranch(u32 index, Error* error);
++void StudioRemoveBranch(u32 index);
++
++} // namespace InputMovie
+diff --git a/src/core/system.cpp b/src/core/system.cpp
+index 9784f11..61e0756 100644
+--- a/src/core/system.cpp
++++ b/src/core/system.cpp
+@@ -26,6 +26,7 @@
+ #include "gte.h"
+ #include "host.h"
+ #include "imgui_overlays.h"
++#include "input_movie.h"
+ #include "interrupt_controller.h"
+ #include "mdec.h"
+ #include "memory_card.h"
+@@ -1654,6 +1655,8 @@ void System::ResetSystem()
+   if (!IsValid())
+     return;
+ 
++  InputMovie::OnSystemReset();
++
+   SaveUndoLoadState();
+   ClearMemorySaveStates(false, false);
+ 
+@@ -1745,6 +1748,9 @@ void System::PauseSystem(bool paused)
+     UpdateDisplayVSync();
+     PerformanceCounters::Reset();
+     ResetThrottler();
++
++    // Input may have changed while paused, e.g. between frame advances.
++    InputMovie::OnResume();
+   }
+ }
+ 
+@@ -2128,6 +2134,8 @@ void System::DestroySystem()
+   if (s_state.state == State::Shutdown)
+     return;
+ 
++  InputMovie::OnSystemShutdown();
++
+   if (s_state.media_capture)
+     StopMediaCapture();
+ 
+@@ -2405,6 +2413,9 @@ void System::FrameDone()
+     InputManager::PollSources();
+   }
+ 
++  // Record the input for the next frame, or replace it with the movie's. Must come after the final input poll.
++  InputMovie::OnFrameBoundary();
++
+   // Frame step can still trigger exit
+   CheckForAndExitExecution();
+ 
+@@ -3359,6 +3370,8 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
+   if (update_display)
+     GPU::UpdateDisplay(true);
+ 
++  InputMovie::OnStateLoaded();
++
+   return true;
+ }
+ 
+@@ -3775,6 +3788,49 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
+   return SaveStateDataToBuffer(buffer->state_data, &buffer->state_size, error);
+ }
+ 
++bool System::SaveStateToMemory(std::vector<u8>* data, Error* error)
++{
++  if (!IsValid())
++  {
++    Error::SetStringView(error, "System is invalid.");
++    return false;
++  }
++
++  data->resize(GetMaxSaveStateSize(false));
++  size_t size = 0;
++  if (!SaveStateDataToBuffer(std::span<u8>(*data), &size, error))
++    return false;
++
++  data->resize(size);
++  return true;
++}
++
++bool System::LoadStateFromMemory(std::span<const u8> data, Error* error)
++{
++  if (!IsValid())
++  {
++    Error::SetStringView(error, "System is invalid.");
++    return false;
++  }
++
++  // Describe the current game/media, so that LoadStateFromBuffer() keeps everything as it is.
++  SaveStateBuffer buffer;
++  buffer.title = s_state.running_game_title;
++  buffer.serial = s_state.running_game_serial;
++  buffer.exe_override = s_state.exe_override;
++  buffer.version = SAVE_STATE_VERSION;
++  buffer.media_subimage_index = 0;
++  if (CDROM::HasMedia())
++  {
++    buffer.media_path = CDROM::GetMediaPath();
++    buffer.media_subimage_index = CDROM::GetMedia()->HasSubImages() ? CDROM::GetMedia()->GetCurrentSubImage() : 0;
++  }
++
++  buffer.state_data.assign(data.data(), data.size());
++  buffer.state_size = data.size();
++  return LoadStateFromBuffer(buffer, error, true);
++}
++
+ bool System::SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error)
+ {
+   if (IsShutdown()) [[unlikely]]
+diff --git a/src/core/system.h b/src/core/system.h
+index 1550403..9b21ea5 100644
+--- a/src/core/system.h
++++ b/src/core/system.h
+@@ -335,6 +335,11 @@ void SaveStateToSlot(bool global, s32 slot);
+ /// State data access, use with care as the media path is not updated.
+ bool SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error);
+ 
++/// Saves/loads a full state to/from a memory buffer. Used by TAS Studio for its state cache. The loaded state must come
++/// from the same game and media. Call on the core thread.
++bool SaveStateToMemory(std::vector<u8>* data, Error* error);
++bool LoadStateFromMemory(std::span<const u8> data, Error* error);
++
+ /// Returns true if global states should be include in the slot list.
+ bool AreGlobalSaveStatesEnabled();
+ 
+diff --git a/src/duckstation-qt/CMakeLists.txt b/src/duckstation-qt/CMakeLists.txt
+index 0bd6658..5b59a8c 100644
+--- a/src/duckstation-qt/CMakeLists.txt
++++ b/src/duckstation-qt/CMakeLists.txt
+@@ -81,6 +81,8 @@ set(SRCS
+   debuggerwindow.cpp
+   debuggerwindow.h
+   debuggerwindow.ui
++  tasstudiowindow.cpp
++  tasstudiowindow.h
+   debuggingsettingswidget.cpp
+   debuggingsettingswidget.h
+   debuggingsettingswidget.ui
+diff --git a/src/duckstation-qt/duckstation-qt.vcxproj b/src/duckstation-qt/duckstation-qt.vcxproj
+index b0307c0..652345d 100644
+--- a/src/duckstation-qt/duckstation-qt.vcxproj
++++ b/src/duckstation-qt/duckstation-qt.vcxproj
+@@ -26,6 +26,7 @@
+     <ClCompile Include="folderssettingswidget.cpp" />
+     <ClCompile Include="debuggermodels.cpp" />
+     <ClCompile Include="debuggerwindow.cpp" />
++    <ClCompile Include="tasstudiowindow.cpp" />
+     <ClCompile Include="gamecheatsettingswidget.cpp" />
+     <ClCompile Include="gamepatchsettingswidget.cpp" />
+     <ClCompile Include="interfacesettingswidget.cpp" />
+@@ -89,6 +90,7 @@
+     <QtMoc Include="autoupdaterdialog.h" />
+     <QtMoc Include="debuggermodels.h" />
+     <QtMoc Include="debuggerwindow.h" />
++    <QtMoc Include="tasstudiowindow.h" />
+     <QtMoc Include="achievementsettingswidget.h" />
+     <QtMoc Include="achievementlogindialog.h" />
+     <QtMoc Include="controllerbindingwidgets.h" />
+diff --git a/src/duckstation-qt/duckstation-qt.vcxproj.filters b/src/duckstation-qt/duckstation-qt.vcxproj.filters
+index f8f1ed3..93e8829 100644
+--- a/src/duckstation-qt/duckstation-qt.vcxproj.filters
++++ b/src/duckstation-qt/duckstation-qt.vcxproj.filters
+@@ -25,6 +25,7 @@
+     <ClCompile Include="memorycardeditorwindow.cpp" />
+     <ClCompile Include="postprocessingsettingswidget.cpp" />
+     <ClCompile Include="debuggerwindow.cpp" />
++    <ClCompile Include="tasstudiowindow.cpp" />
+     <ClCompile Include="debuggermodels.cpp" />
+     <ClCompile Include="memoryviewwidget.cpp" />
+     <ClCompile Include="emulationsettingswidget.cpp" />
+@@ -100,6 +101,7 @@
+     <QtMoc Include="postprocessingsettingswidget.h" />
+     <QtMoc Include="debuggermodels.h" />
+     <QtMoc Include="debuggerwindow.h" />
++    <QtMoc Include="tasstudiowindow.h" />
+     <QtMoc Include="emulationsettingswidget.h" />
+     <QtMoc Include="folderssettingswidget.h" />
+     <QtMoc Include="achievementsettingswidget.h" />
+diff --git a/src/duckstation-qt/mainwindow.cpp b/src/duckstation-qt/mainwindow.cpp
+index c2107d5..598ea03 100644
+--- a/src/duckstation-qt/mainwindow.cpp
++++ b/src/duckstation-qt/mainwindow.cpp
+@@ -8,6 +8,7 @@
+ #include "controllersettingswindow.h"
+ #include "coverdownloadwindow.h"
+ #include "debuggerwindow.h"
++#include "tasstudiowindow.h"
+ #include "displaywidget.h"
+ #include "gamelistsettingswidget.h"
+ #include "gamelistwidget.h"
+@@ -908,6 +909,7 @@ void MainWindow::destroySubWindows()
+   QtUtils::CloseAndDeleteWindow(m_memory_editor_window);
+   QtUtils::CloseAndDeleteWindow(m_memory_scanner_window);
+   QtUtils::CloseAndDeleteWindow(m_debugger_window);
++  QtUtils::CloseAndDeleteWindow(m_tas_studio_window);
+   QtUtils::CloseAndDeleteWindow(m_memory_card_editor_window);
+   QtUtils::CloseAndDeleteWindow(m_auto_updater_dialog);
+   QtUtils::CloseAndDeleteWindow(m_controller_settings_window);
+@@ -2342,6 +2344,8 @@ void MainWindow::updateEmulationActions()
+   m_ui.menuCheats->menuAction()->setDisabled(starting_or_not_running || achievements_hardcore_mode);
+   m_ui.menuCheats->setDisabled(starting_or_not_running || achievements_hardcore_mode);
+   m_ui.actionCPUDebugger->setDisabled(achievements_hardcore_mode);
++  if (m_action_tas_studio)
++    m_action_tas_studio->setDisabled(starting_or_not_running || achievements_hardcore_mode);
+   m_ui.actionMemoryEditor->setDisabled(achievements_hardcore_mode);
+   m_ui.actionMemoryScanner->setDisabled(achievements_hardcore_mode);
+   m_ui.actionFreeCamera->setDisabled(achievements_hardcore_mode);
+@@ -2717,6 +2721,12 @@ void MainWindow::connectSignals()
+   connect(m_ui.actionStopMediaCapture, &QAction::triggered, this, &MainWindow::onToolsStopMediaCaptureTriggered);
+   connect(m_ui.actionCaptureGPUFrame, &QAction::triggered, g_core_thread, &CoreThread::captureGPUFrameDump);
+   connect(m_ui.actionCPUDebugger, &QAction::triggered, this, &MainWindow::openCPUDebugger);
++
++  // TAS Studio lives next to the debugger in the Tools menu.
++  m_action_tas_studio = new QAction(tr("TAS Studio"), this);
++  m_action_tas_studio->setDisabled(true);
++  m_ui.menuTools->insertAction(m_ui.actionTTYWindow, m_action_tas_studio);
++  connect(m_action_tas_studio, &QAction::triggered, this, &MainWindow::openTASStudio);
+   connect(m_ui.actionOpenDataDirectory, &QAction::triggered, this, &MainWindow::onToolsOpenDataDirectoryTriggered);
+   connect(m_ui.actionOpenTextureDirectory, &QAction::triggered, this,
+           &MainWindow::onToolsOpenTextureDirectoryTriggered);
+@@ -3457,6 +3467,7 @@ void MainWindow::onAchievementsHardcoreModeChanged(bool enabled)
+   if (enabled)
+   {
+     QtUtils::CloseAndDeleteWindow(m_debugger_window);
++    QtUtils::CloseAndDeleteWindow(m_tas_studio_window);
+     QtUtils::CloseAndDeleteWindow(m_memory_editor_window);
+     QtUtils::CloseAndDeleteWindow(m_memory_scanner_window);
+   }
+@@ -3673,6 +3684,23 @@ void MainWindow::openCPUDebugger()
+   QtUtils::ShowOrRaiseWindow(m_debugger_window, this, true);
+ }
+ 
++void MainWindow::openTASStudio()
++{
++  if (s_locals.achievements_hardcore_mode)
++    return;
++
++  if (!m_tas_studio_window)
++  {
++    m_tas_studio_window = new TASStudioWindow();
++    connect(m_tas_studio_window, &TASStudioWindow::closed, this, [this]() {
++      m_tas_studio_window->deleteLater();
++      m_tas_studio_window = nullptr;
++    });
++  }
++
++  QtUtils::ShowOrRaiseWindow(m_tas_studio_window, this, true);
++}
++
+ void MainWindow::onToolsOpenDataDirectoryTriggered()
+ {
+   QtUtils::OpenURL(this, QUrl::fromLocalFile(QString::fromStdString(EmuFolders::DataRoot)));
+diff --git a/src/duckstation-qt/mainwindow.h b/src/duckstation-qt/mainwindow.h
+index a28a836..6111d9f 100644
+--- a/src/duckstation-qt/mainwindow.h
++++ b/src/duckstation-qt/mainwindow.h
+@@ -33,6 +33,7 @@ class ControllerSettingsWindow;
+ class AutoUpdaterDialog;
+ class MemoryCardEditorWindow;
+ class DebuggerWindow;
++class TASStudioWindow;
+ class MemoryScannerWindow;
+ class MemoryEditorWindow;
+ class CoverDownloadWindow;
+@@ -326,6 +327,7 @@ private:
+   void onDebugLogChannelsMenuAboutToShow();
+   void onDebugCDROMLidStateChanged();
+   void openCPUDebugger();
++  void openTASStudio();
+ 
+   Ui::MainWindow m_ui;
+ 
+@@ -361,6 +363,8 @@ private:
+   AutoUpdaterDialog* m_auto_updater_dialog = nullptr;
+   MemoryCardEditorWindow* m_memory_card_editor_window = nullptr;
+   DebuggerWindow* m_debugger_window = nullptr;
++  TASStudioWindow* m_tas_studio_window = nullptr;
++  QAction* m_action_tas_studio = nullptr;
+   MemoryScannerWindow* m_memory_scanner_window = nullptr;
+   MemoryEditorWindow* m_memory_editor_window = nullptr;
+   CoverDownloadWindow* m_cover_download_window = nullptr;
+diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
+new file mode 100644
+index 0000000..8c08b28
+--- /dev/null
++++ b/src/duckstation-qt/tasstudiowindow.cpp
+@@ -0,0 +1,966 @@
++// SPDX-License-Identifier: CC-BY-NC-ND-4.0
++
++#include "tasstudiowindow.h"
++
++#include "core/host.h"
++#include "core/system.h"
++#include "core/types.h"
++
++#include "common/error.h"
++
++#include <QtCore/QPointer>
++#include <QtGui/QBrush>
++#include <QtGui/QColor>
++#include <QtGui/QFont>
++#include <QtGui/QMouseEvent>
++#include <QtGui/QAction>
++#include <QtWidgets/QGroupBox>
++#include <QtWidgets/QHBoxLayout>
++#include <QtWidgets/QHeaderView>
++#include <QtWidgets/QInputDialog>
++#include <QtWidgets/QMenuBar>
++#include <QtWidgets/QMessageBox>
++#include <QtWidgets/QSplitter>
++#include <QtWidgets/QStatusBar>
++#include <QtWidgets/QVBoxLayout>
++
++#include <algorithm>
++#include <set>
++
++namespace {
++
++struct ButtonInfo
++{
++  const char* label;
++  const char* name;
++  u8 bit; // bit in the active-low button word
++};
++
++// Same bit layout as DigitalController/AnalogController.
++constexpr ButtonInfo BUTTONS[] = {
++  {"Up", "Up", 4},      {"Dn", "Down", 6},     {"Lt", "Left", 7},     {"Rt", "Right", 5},
++  {"X", "Cross", 14},   {"O", "Circle", 13},   {"Sq", "Square", 15},  {"Tr", "Triangle", 12},
++  {"L1", "L1", 10},     {"R1", "R1", 11},      {"L2", "L2", 8},       {"R2", "R2", 9},
++  {"L3", "L3", 1},      {"R3", "R3", 2},       {"Sel", "Select", 0},  {"Sta", "Start", 3},
++};
++constexpr const char* AXIS_LABELS[] = {"LX", "LY", "RX", "RY"};
++constexpr const char* AXIS_NAMES[] = {"Left stick X", "Left stick Y", "Right stick X", "Right stick Y"};
++
++constexpr int BUTTON_COLUMN_WIDTH = 30;
++constexpr int AXIS_COLUMN_WIDTH = 34;
++constexpr int FRAME_COLUMN_WIDTH = 70;
++
++const QColor COLOR_CURSOR(0xB3, 0xE0, 0xF7);
++const QColor COLOR_VALID(0xD9, 0xF7, 0xD9);
++const QColor COLOR_VALID_ALT(0xC8, 0xEF, 0xC8);
++const QColor COLOR_INVALID(0xFF, 0xFF, 0xFF);
++const QColor COLOR_INVALID_ALT(0xF2, 0xF2, 0xF2);
++const QColor COLOR_MARKER(0xC9, 0xE4, 0xFF);
++
++} // namespace
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Model
++// ---------------------------------------------------------------------------------------------------------------------
++
++TASPianoRollModel::TASPianoRollModel(QObject* parent) : QAbstractTableModel(parent)
++{
++  rebuildColumns();
++}
++
++bool TASPianoRollModel::hasAxes(u8 controller_type)
++{
++  return controller_type == static_cast<u8>(ControllerType::AnalogController);
++}
++
++void TASPianoRollModel::rebuildColumns()
++{
++  m_columns.clear();
++  m_columns.push_back({ColumnKind::Frame, 0, 0});
++  for (u32 pad = 0; pad < m_status.pad_count; pad++)
++  {
++    for (u32 b = 0; b < std::size(BUTTONS); b++)
++      m_columns.push_back({ColumnKind::Button, pad, BUTTONS[b].bit});
++    if (hasAxes(m_status.pad_types[m_status.pad_slots[pad]]))
++    {
++      for (u32 a = 0; a < 4; a++)
++        m_columns.push_back({ColumnKind::Axis, pad, a});
++    }
++  }
++}
++
++int TASPianoRollModel::rowCount(const QModelIndex& parent) const
++{
++  return parent.isValid() ? 0 : m_rows;
++}
++
++int TASPianoRollModel::columnCount(const QModelIndex& parent) const
++{
++  return parent.isValid() ? 0 : static_cast<int>(m_columns.size());
++}
++
++Qt::ItemFlags TASPianoRollModel::flags(const QModelIndex& index) const
++{
++  if (!index.isValid())
++    return Qt::NoItemFlags;
++  return Qt::ItemIsEnabled | Qt::ItemIsSelectable;
++}
++
++QVariant TASPianoRollModel::headerData(int section, Qt::Orientation orientation, int role) const
++{
++  if (orientation != Qt::Horizontal || section < 0 || section >= static_cast<int>(m_columns.size()))
++    return QVariant();
++
++  const Column& col = m_columns[static_cast<size_t>(section)];
++  if (role == Qt::DisplayRole)
++  {
++    switch (col.kind)
++    {
++      case ColumnKind::Frame:
++        return tr("Frame#");
++      case ColumnKind::Button:
++      {
++        for (const ButtonInfo& b : BUTTONS)
++        {
++          if (b.bit == col.index)
++            return QString::fromLatin1(b.label);
++        }
++        return QVariant();
++      }
++      case ColumnKind::Axis:
++        return QString::fromLatin1(AXIS_LABELS[col.index]);
++    }
++  }
++  else if (role == Qt::ToolTipRole)
++  {
++    const QString pad = tr("Pad %1").arg(col.pad + 1);
++    switch (col.kind)
++    {
++      case ColumnKind::Frame:
++        return tr("Double-click a frame number to go to that frame.");
++      case ColumnKind::Button:
++        for (const ButtonInfo& b : BUTTONS)
++        {
++          if (b.bit == col.index)
++            return QStringLiteral("%1: %2").arg(pad, QString::fromLatin1(b.name));
++        }
++        return QVariant();
++      case ColumnKind::Axis:
++        return QStringLiteral("%1: %2 (0-255, 127 = centre). Double-click to edit.")
++          .arg(pad, QString::fromLatin1(AXIS_NAMES[col.index]));
++    }
++  }
++  else if (role == Qt::TextAlignmentRole)
++  {
++    return Qt::AlignCenter;
++  }
++
++  return QVariant();
++}
++
++QVariant TASPianoRollModel::data(const QModelIndex& index, int role) const
++{
++  if (!index.isValid() || index.row() >= m_rows || index.column() >= static_cast<int>(m_columns.size()))
++    return QVariant();
++
++  const u32 frame = static_cast<u32>(index.row());
++  const Column& col = m_columns[static_cast<size_t>(index.column())];
++
++  switch (role)
++  {
++    case Qt::DisplayRole:
++    {
++      if (col.kind == ColumnKind::Frame)
++        return QString::number(frame);
++
++      InputMovie::PadInput in;
++      if (!InputMovie::GetStudioFrame(frame, col.pad, &in))
++        return QVariant();
++
++      if (col.kind == ColumnKind::Button)
++      {
++        if (in.buttons & (1u << col.index))
++          return QVariant(); // released
++
++        for (const ButtonInfo& b : BUTTONS)
++        {
++          if (b.bit == col.index)
++            return QString::fromLatin1(b.label);
++        }
++        return QVariant();
++      }
++
++      const u8 value = in.axes[col.index];
++      return (value == 0x7F) ? QVariant() : QVariant(static_cast<int>(value));
++    }
++
++    case Qt::BackgroundRole:
++    {
++      if (frame == m_status.current_frame)
++        return QBrush(COLOR_CURSOR);
++
++      if (col.kind == ColumnKind::Frame)
++      {
++        for (const InputMovie::StudioMarker& m : m_markers)
++        {
++          if (m.frame == frame)
++            return QBrush(COLOR_MARKER);
++        }
++      }
++
++      const bool valid = frame < m_status.valid_frames;
++      const bool alt = (col.kind != ColumnKind::Frame) && (col.pad & 1);
++      return QBrush(valid ? (alt ? COLOR_VALID_ALT : COLOR_VALID) : (alt ? COLOR_INVALID_ALT : COLOR_INVALID));
++    }
++
++    case Qt::ForegroundRole:
++      return QBrush(Qt::black);
++
++    case Qt::FontRole:
++    {
++      QFont font;
++      font.setBold(true);
++      return font;
++    }
++
++    case Qt::TextAlignmentRole:
++      return Qt::AlignCenter;
++
++    default:
++      return QVariant();
++  }
++}
++
++bool TASPianoRollModel::refresh()
++{
++  const InputMovie::StudioStatus st = InputMovie::GetStudioStatus();
++  const bool layout_changed = (st.pad_count != m_status.pad_count || st.pad_slots != m_status.pad_slots ||
++                               st.pad_types != m_status.pad_types || st.active != m_status.active);
++  const bool changed = layout_changed || st.revision != m_status.revision || st.current_frame != m_status.current_frame ||
++                       st.frame_count != m_status.frame_count;
++  if (!changed)
++  {
++    m_status = st;
++    return false;
++  }
++
++  if (layout_changed)
++  {
++    beginResetModel();
++    m_status = st;
++    m_rows = st.active ? static_cast<int>(st.frame_count) : 0;
++    rebuildColumns();
++    endResetModel();
++    return true;
++  }
++
++  const int new_rows = static_cast<int>(st.frame_count);
++  if (new_rows > m_rows)
++  {
++    beginInsertRows(QModelIndex(), m_rows, new_rows - 1);
++    m_rows = new_rows;
++    m_status = st;
++    endInsertRows();
++  }
++  else if (new_rows < m_rows)
++  {
++    beginRemoveRows(QModelIndex(), new_rows, m_rows - 1);
++    m_rows = new_rows;
++    m_status = st;
++    endRemoveRows();
++  }
++  else
++  {
++    m_status = st;
++  }
++
++  if (m_rows > 0)
++    Q_EMIT dataChanged(index(0, 0), index(m_rows - 1, columnCount() - 1));
++  return true;
++}
++
++void TASPianoRollModel::setMarkers(std::vector<InputMovie::StudioMarker> markers)
++{
++  m_markers = std::move(markers);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// View
++// ---------------------------------------------------------------------------------------------------------------------
++
++TASPianoRollView::TASPianoRollView(QWidget* parent) : QTableView(parent)
++{
++  setSelectionBehavior(QAbstractItemView::SelectRows);
++  setSelectionMode(QAbstractItemView::ExtendedSelection);
++  setEditTriggers(QAbstractItemView::NoEditTriggers);
++  setShowGrid(false);
++  setAlternatingRowColors(false);
++  setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
++  setMouseTracking(false);
++  verticalHeader()->hide();
++  verticalHeader()->setDefaultSectionSize(fontMetrics().height() + 2);
++  verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
++  horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
++  horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
++  horizontalHeader()->setHighlightSections(false);
++}
++
++bool TASPianoRollView::paintAt(const QModelIndex& index)
++{
++  if (!index.isValid())
++    return false;
++
++  const auto* model = qobject_cast<const TASPianoRollModel*>(index.model());
++  const TASPianoRollModel::Column col = model->column(index.column());
++  if (col.kind != TASPianoRollModel::ColumnKind::Button)
++    return false;
++
++  Q_EMIT buttonPainted(index.row(), static_cast<int>(col.pad), static_cast<int>(col.index), m_paint_value);
++  return true;
++}
++
++void TASPianoRollView::mousePressEvent(QMouseEvent* event)
++{
++  const QModelIndex index = indexAt(event->position().toPoint());
++  if (event->button() == Qt::LeftButton && index.isValid())
++  {
++    const auto* model = qobject_cast<const TASPianoRollModel*>(this->model());
++    const TASPianoRollModel::Column col = model->column(index.column());
++    if (col.kind == TASPianoRollModel::ColumnKind::Button)
++    {
++      // Toggle: the first cell decides whether the drag presses or releases.
++      InputMovie::PadInput in;
++      const bool pressed = InputMovie::GetStudioFrame(static_cast<u32>(index.row()), col.pad, &in) &&
++                           !(in.buttons & (1u << col.index));
++      m_paint_value = !pressed;
++      m_painting = true;
++      m_paint_column = index.column();
++      m_last_row = index.row();
++      paintAt(index);
++      event->accept();
++      return;
++    }
++  }
++
++  QTableView::mousePressEvent(event);
++}
++
++void TASPianoRollView::mouseMoveEvent(QMouseEvent* event)
++{
++  if (m_painting)
++  {
++    // Fill every row passed over, so that a fast drag leaves no gaps.
++    const QModelIndex index = indexAt(QPoint(columnViewportPosition(m_paint_column) + 1, event->position().toPoint().y()));
++    if (index.isValid() && index.row() != m_last_row)
++    {
++      const int step = (index.row() > m_last_row) ? 1 : -1;
++      for (int row = m_last_row + step; row != index.row() + step; row += step)
++        paintAt(model()->index(row, m_paint_column));
++      m_last_row = index.row();
++    }
++    event->accept();
++    return;
++  }
++
++  QTableView::mouseMoveEvent(event);
++}
++
++void TASPianoRollView::mouseReleaseEvent(QMouseEvent* event)
++{
++  if (m_painting)
++  {
++    m_painting = false;
++    event->accept();
++    return;
++  }
++
++  QTableView::mouseReleaseEvent(event);
++}
++
++void TASPianoRollView::mouseDoubleClickEvent(QMouseEvent* event)
++{
++  const QModelIndex index = indexAt(event->position().toPoint());
++  if (event->button() == Qt::LeftButton && index.isValid())
++  {
++    const auto* model = qobject_cast<const TASPianoRollModel*>(this->model());
++    const TASPianoRollModel::Column col = model->column(index.column());
++    if (col.kind == TASPianoRollModel::ColumnKind::Frame)
++    {
++      Q_EMIT seekRequested(index.row());
++      return;
++    }
++    if (col.kind == TASPianoRollModel::ColumnKind::Axis)
++    {
++      Q_EMIT axisEditRequested(index.row(), static_cast<int>(col.pad), static_cast<int>(col.index));
++      return;
++    }
++    if (col.kind == TASPianoRollModel::ColumnKind::Button)
++    {
++      // The second click of a double click is a press as well; treat it as one more toggle.
++      mousePressEvent(event);
++      return;
++    }
++  }
++
++  QTableView::mouseDoubleClickEvent(event);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Window
++// ---------------------------------------------------------------------------------------------------------------------
++
++TASStudioWindow::TASStudioWindow()
++{
++  setWindowTitle(tr("TAS Studio"));
++  resize(1000, 700);
++
++  m_model = new TASPianoRollModel(this);
++  m_view = new TASPianoRollView(this);
++  m_view->setModel(m_model);
++  connect(m_view, &TASPianoRollView::buttonPainted, this, &TASStudioWindow::onButtonPainted);
++  connect(m_view, &TASPianoRollView::axisEditRequested, this, &TASStudioWindow::onAxisEditRequested);
++  connect(m_view, &TASPianoRollView::seekRequested, this, &TASStudioWindow::onSeekRequested);
++
++  QWidget* side = new QWidget(this);
++  QVBoxLayout* side_layout = new QVBoxLayout(side);
++  side_layout->setContentsMargins(4, 4, 4, 4);
++  side_layout->addWidget(createPlaybackPanel());
++  side_layout->addWidget(createBranchesPanel(), 1);
++  side_layout->addWidget(createMarkersPanel(), 1);
++  side->setMinimumWidth(260);
++  side->setMaximumWidth(340);
++
++  QSplitter* splitter = new QSplitter(Qt::Horizontal, this);
++  splitter->addWidget(m_view);
++  splitter->addWidget(side);
++  splitter->setStretchFactor(0, 1);
++  splitter->setStretchFactor(1, 0);
++  splitter->setChildrenCollapsible(false);
++  setCentralWidget(splitter);
++
++  m_status_label = new QLabel(this);
++  statusBar()->addPermanentWidget(m_status_label);
++  m_hint_label = new QLabel(this);
++  statusBar()->addWidget(m_hint_label, 1);
++
++  createMenus();
++
++  m_timer = new QTimer(this);
++  connect(m_timer, &QTimer::timeout, this, &TASStudioWindow::onTimer);
++  m_timer->start(50);
++  onTimer();
++}
++
++TASStudioWindow::~TASStudioWindow() = default;
++
++void TASStudioWindow::createMenus()
++{
++  QMenu* file = menuBar()->addMenu(tr("&File"));
++  file->addAction(tr("New Project From Power-On"), this, &TASStudioWindow::onNewFromPowerOn);
++  file->addAction(tr("New Project From Current State"), this, &TASStudioWindow::onNewFromCurrentState);
++  file->addAction(tr("Open Project"), this, &TASStudioWindow::onOpenProject);
++  file->addSeparator();
++  file->addAction(tr("Save Project"), QKeySequence::Save, this, &TASStudioWindow::onSaveProject);
++  file->addSeparator();
++  file->addAction(tr("Close"), this, &QWidget::close);
++
++  QMenu* edit = menuBar()->addMenu(tr("&Edit"));
++  edit->addAction(tr("Insert Frame(s) Above Selection"), QKeySequence(Qt::Key_Insert), this,
++                  &TASStudioWindow::onInsertFrames);
++  edit->addAction(tr("Delete Selected Frame(s)"), QKeySequence(Qt::Key_Delete), this,
++                  &TASStudioWindow::onDeleteFrames);
++}
++
++QWidget* TASStudioWindow::createPlaybackPanel()
++{
++  QGroupBox* box = new QGroupBox(tr("Playback"), this);
++  QVBoxLayout* layout = new QVBoxLayout(box);
++
++  QHBoxLayout* buttons = new QHBoxLayout();
++  m_previous_marker = new QPushButton(QStringLiteral("<<"), box);
++  m_previous_marker->setToolTip(tr("Go to the previous marker"));
++  m_frame_back = new QPushButton(QStringLiteral("<"), box);
++  m_frame_back->setToolTip(tr("Go back one frame"));
++  m_play_pause = new QPushButton(QStringLiteral(">||"), box);
++  m_play_pause->setToolTip(tr("Play / pause"));
++  m_frame_advance = new QPushButton(QStringLiteral(">"), box);
++  m_frame_advance->setToolTip(tr("Advance one frame"));
++  m_next_marker = new QPushButton(QStringLiteral(">>"), box);
++  m_next_marker->setToolTip(tr("Go to the next marker"));
++  for (QPushButton* b : {m_previous_marker, m_frame_back, m_play_pause, m_frame_advance, m_next_marker})
++  {
++    b->setMinimumWidth(36);
++    b->setFocusPolicy(Qt::NoFocus);
++    buttons->addWidget(b);
++  }
++  layout->addLayout(buttons);
++
++  connect(m_previous_marker, &QPushButton::clicked, this, &TASStudioWindow::onPreviousMarker);
++  connect(m_frame_back, &QPushButton::clicked, this, &TASStudioWindow::onFrameBack);
++  connect(m_play_pause, &QPushButton::clicked, this, &TASStudioWindow::onPlayPause);
++  connect(m_frame_advance, &QPushButton::clicked, this, &TASStudioWindow::onFrameAdvance);
++  connect(m_next_marker, &QPushButton::clicked, this, &TASStudioWindow::onNextMarker);
++
++  m_follow_cursor = new QCheckBox(tr("Follow cursor"), box);
++  m_follow_cursor->setChecked(true);
++  m_turbo_seek = new QCheckBox(tr("Turbo seek"), box);
++  m_turbo_seek->setChecked(true);
++  m_turbo_seek->setToolTip(tr("Run at full speed while moving to another frame."));
++  connect(m_turbo_seek, &QCheckBox::toggled, this,
++          [](bool checked) { Host::RunOnCoreThread([checked]() { InputMovie::StudioSetSeekTurbo(checked); }); });
++  m_recording_mode = new QCheckBox(tr("Recording mode"), box);
++  m_recording_mode->setToolTip(
++    tr("While on, the live controller input overwrites the movie as frames advance. Turn it off to edit the "
++       "piano roll safely."));
++  connect(m_recording_mode, &QCheckBox::toggled, this, &TASStudioWindow::onRecordingModeToggled);
++
++  layout->addWidget(m_follow_cursor);
++  layout->addWidget(m_turbo_seek);
++  layout->addWidget(m_recording_mode);
++  return box;
++}
++
++QWidget* TASStudioWindow::createBranchesPanel()
++{
++  QGroupBox* box = new QGroupBox(tr("Branches"), this);
++  QVBoxLayout* layout = new QVBoxLayout(box);
++
++  m_branches = new QTreeWidget(box);
++  m_branches->setColumnCount(3);
++  m_branches->setHeaderLabels({tr("#"), tr("Frame"), tr("UserText")});
++  m_branches->setRootIsDecorated(false);
++  m_branches->header()->setStretchLastSection(true);
++  m_branches->setColumnWidth(0, 30);
++  m_branches->setColumnWidth(1, 60);
++  connect(m_branches, &QTreeWidget::itemDoubleClicked, this, [this]() { onLoadBranch(); });
++  layout->addWidget(m_branches);
++
++  QHBoxLayout* buttons = new QHBoxLayout();
++  QPushButton* add = new QPushButton(QStringLiteral("+"), box);
++  add->setToolTip(tr("Save the current movie as a branch"));
++  QPushButton* load = new QPushButton(tr("Load"), box);
++  load->setToolTip(tr("Switch to the selected branch"));
++  QPushButton* remove = new QPushButton(tr("Remove"), box);
++  for (QPushButton* b : {add, load, remove})
++  {
++    b->setFocusPolicy(Qt::NoFocus);
++    buttons->addWidget(b);
++  }
++  buttons->addStretch(1);
++  layout->addLayout(buttons);
++
++  connect(add, &QPushButton::clicked, this, &TASStudioWindow::onAddBranch);
++  connect(load, &QPushButton::clicked, this, &TASStudioWindow::onLoadBranch);
++  connect(remove, &QPushButton::clicked, this, &TASStudioWindow::onRemoveBranch);
++  return box;
++}
++
++QWidget* TASStudioWindow::createMarkersPanel()
++{
++  QGroupBox* box = new QGroupBox(tr("Markers"), this);
++  QVBoxLayout* layout = new QVBoxLayout(box);
++
++  m_markers = new QTreeWidget(box);
++  m_markers->setColumnCount(2);
++  m_markers->setHeaderLabels({tr("Frame"), tr("Text")});
++  m_markers->setRootIsDecorated(false);
++  m_markers->header()->setStretchLastSection(true);
++  m_markers->setColumnWidth(0, 60);
++  connect(m_markers, &QTreeWidget::itemDoubleClicked, this,
++          [this](QTreeWidgetItem* item, int) { onMarkerActivated(item); });
++  layout->addWidget(m_markers);
++
++  QHBoxLayout* buttons = new QHBoxLayout();
++  QPushButton* add = new QPushButton(QStringLiteral("+"), box);
++  add->setToolTip(tr("Add or edit a marker at the selected frame (or the current one)"));
++  QPushButton* remove = new QPushButton(tr("Remove"), box);
++  for (QPushButton* b : {add, remove})
++  {
++    b->setFocusPolicy(Qt::NoFocus);
++    buttons->addWidget(b);
++  }
++  buttons->addStretch(1);
++  layout->addLayout(buttons);
++
++  connect(add, &QPushButton::clicked, this, &TASStudioWindow::onAddMarker);
++  connect(remove, &QPushButton::clicked, this, &TASStudioWindow::onRemoveMarker);
++  return box;
++}
++
++void TASStudioWindow::closeEvent(QCloseEvent* event)
++{
++  m_timer->stop();
++  Host::RunOnCoreThread([]() { InputMovie::StudioClose(true); });
++  QMainWindow::closeEvent(event);
++  Q_EMIT closed();
++}
++
++void TASStudioWindow::reportResult(bool success, const QString& error)
++{
++  if (success)
++    return;
++
++  m_hint_label->setText(error);
++  QMessageBox::warning(this, tr("TAS Studio"), error);
++}
++
++void TASStudioWindow::requestCoreCall(std::function<bool(Error*)> call)
++{
++  Host::RunOnCoreThread([window = QPointer<TASStudioWindow>(this), call = std::move(call)]() {
++    Error error;
++    const bool ok = call(&error);
++    if (!ok && window)
++    {
++      QMetaObject::invokeMethod(
++        window.data(), [window, text = QString::fromStdString(error.GetDescription())]() {
++          if (window)
++            window->reportResult(false, text);
++        },
++        Qt::QueuedConnection);
++    }
++  });
++}
++
++std::vector<int> TASStudioWindow::selectedRows() const
++{
++  std::set<int> rows;
++  for (const QModelIndex& index : m_view->selectionModel()->selectedIndexes())
++    rows.insert(index.row());
++  return std::vector<int>(rows.begin(), rows.end());
++}
++
++// ---- periodic refresh -----------------------------------------------------------------------------------------------
++
++void TASStudioWindow::onTimer()
++{
++  m_model->setMarkers(InputMovie::GetStudioMarkers());
++  const bool changed = m_model->refresh();
++  const InputMovie::StudioStatus& st = m_model->status();
++
++  if (st.active != m_last_active)
++  {
++    m_last_active = st.active;
++    if (st.active)
++    {
++      // Column widths depend on the pads.
++      for (int c = 0; c < m_model->columnCount(); c++)
++      {
++        const auto kind = m_model->column(c).kind;
++        m_view->setColumnWidth(c, kind == TASPianoRollModel::ColumnKind::Frame  ? FRAME_COLUMN_WIDTH :
++                                  kind == TASPianoRollModel::ColumnKind::Button ? BUTTON_COLUMN_WIDTH :
++                                                                                  AXIS_COLUMN_WIDTH);
++      }
++    }
++    m_hint_label->setText(st.active ? QString() :
++                                      tr("No project is open. Use File > New Project or Open Project."));
++  }
++
++  if (st.active && st.current_frame != m_last_cursor)
++  {
++    m_last_cursor = st.current_frame;
++    if (m_follow_cursor->isChecked() && static_cast<int>(st.current_frame) < m_model->rowCount())
++      m_view->scrollTo(m_model->index(static_cast<int>(st.current_frame), 0), QAbstractItemView::PositionAtCenter);
++  }
++
++  if (changed || st.revision != m_last_revision)
++  {
++    m_last_revision = st.revision;
++    refreshSidePanels();
++  }
++
++  updateStatusText();
++}
++
++void TASStudioWindow::refreshSidePanels()
++{
++  const InputMovie::StudioStatus& st = m_model->status();
++  m_updating_ui = true;
++  m_recording_mode->setChecked(st.recording_mode);
++
++  const bool enabled = st.active;
++  for (QWidget* w : std::initializer_list<QWidget*>{m_previous_marker, m_frame_back, m_play_pause, m_frame_advance,
++                                                    m_next_marker, m_recording_mode, m_turbo_seek})
++  {
++    w->setEnabled(enabled);
++  }
++
++  // Markers
++  {
++    const auto markers = InputMovie::GetStudioMarkers();
++    const int selected = m_markers->currentIndex().row();
++    m_markers->clear();
++    for (const InputMovie::StudioMarker& m : markers)
++    {
++      auto* item = new QTreeWidgetItem(m_markers);
++      item->setText(0, QString::number(m.frame));
++      item->setText(1, QString::fromStdString(m.text));
++    }
++    if (selected >= 0 && selected < m_markers->topLevelItemCount())
++      m_markers->setCurrentItem(m_markers->topLevelItem(selected));
++  }
++
++  // Branches
++  {
++    const auto branches = InputMovie::GetStudioBranches();
++    const int selected = m_branches->currentIndex().row();
++    m_branches->clear();
++    int number = 1;
++    for (const InputMovie::StudioMarker& b : branches)
++    {
++      auto* item = new QTreeWidgetItem(m_branches);
++      item->setText(0, QString::number(number++));
++      item->setText(1, QString::number(b.frame));
++      item->setText(2, QString::fromStdString(b.text));
++    }
++    if (selected >= 0 && selected < m_branches->topLevelItemCount())
++      m_branches->setCurrentItem(m_branches->topLevelItem(selected));
++  }
++
++  m_updating_ui = false;
++}
++
++void TASStudioWindow::updateStatusText()
++{
++  const InputMovie::StudioStatus& st = m_model->status();
++  if (!st.active)
++  {
++    m_status_label->setText(QString());
++    return;
++  }
++
++  const size_t selected = selectedRows().size();
++  m_status_label->setText(tr("Frame %1 / %2   Selected: %3 frames, States: %4%5")
++                            .arg(st.current_frame)
++                            .arg(st.frame_count)
++                            .arg(selected)
++                            .arg(st.state_count)
++                            .arg(st.seeking ? tr("   (seeking...)") : QString()));
++}
++
++// ---- playback -------------------------------------------------------------------------------------------------------
++
++void TASStudioWindow::onPlayPause()
++{
++  Host::RunOnCoreThread([]() { System::PauseSystem(!System::IsPaused()); });
++}
++
++void TASStudioWindow::onFrameAdvance()
++{
++  Host::RunOnCoreThread([]() { System::FrameStep(); });
++}
++
++void TASStudioWindow::onFrameBack()
++{
++  const u32 frame = m_model->status().current_frame;
++  if (frame == 0)
++    return;
++
++  requestCoreCall([frame](Error* error) { return InputMovie::StudioSeek(frame - 1, error); });
++}
++
++void TASStudioWindow::onPreviousMarker()
++{
++  const u32 current = m_model->status().current_frame;
++  std::optional<u32> target;
++  for (const InputMovie::StudioMarker& m : InputMovie::GetStudioMarkers())
++  {
++    if (m.frame < current)
++      target = m.frame; // sorted by frame, so the last one wins
++  }
++
++  if (target)
++    requestCoreCall([f = *target](Error* error) { return InputMovie::StudioSeek(f, error); });
++}
++
++void TASStudioWindow::onNextMarker()
++{
++  const u32 current = m_model->status().current_frame;
++  for (const InputMovie::StudioMarker& m : InputMovie::GetStudioMarkers())
++  {
++    if (m.frame > current)
++    {
++      requestCoreCall([f = m.frame](Error* error) { return InputMovie::StudioSeek(f, error); });
++      return;
++    }
++  }
++}
++
++void TASStudioWindow::onRecordingModeToggled(bool checked)
++{
++  if (m_updating_ui)
++    return;
++
++  Host::RunOnCoreThread([checked]() { InputMovie::StudioSetRecordingMode(checked); });
++}
++
++void TASStudioWindow::onSeekRequested(int row)
++{
++  requestCoreCall([row](Error* error) { return InputMovie::StudioSeek(static_cast<u32>(row), error); });
++}
++
++// ---- editing --------------------------------------------------------------------------------------------------------
++
++void TASStudioWindow::onButtonPainted(int row, int pad, int bit, bool pressed)
++{
++  Host::RunOnCoreThread([row, pad, bit, pressed]() {
++    InputMovie::PadInput in;
++    if (!InputMovie::GetStudioFrame(static_cast<u32>(row), static_cast<u32>(pad), &in))
++      return;
++
++    if (pressed)
++      in.buttons &= static_cast<u16>(~(1u << bit));
++    else
++      in.buttons |= static_cast<u16>(1u << bit);
++
++    InputMovie::StudioSetFrame(static_cast<u32>(row), static_cast<u32>(pad), in);
++  });
++}
++
++void TASStudioWindow::onAxisEditRequested(int row, int pad, int axis)
++{
++  InputMovie::PadInput current;
++  if (!InputMovie::GetStudioFrame(static_cast<u32>(row), static_cast<u32>(pad), &current))
++    return;
++
++  bool ok = false;
++  const int value = QInputDialog::getInt(this, tr("Edit Stick"),
++                                         tr("%1 at frame %2 (0-255, 127 = centre):")
++                                           .arg(QString::fromLatin1(AXIS_NAMES[axis]))
++                                           .arg(row),
++                                         current.axes[static_cast<size_t>(axis)], 0, 255, 1, &ok);
++  if (!ok)
++    return;
++
++  Host::RunOnCoreThread([row, pad, axis, value]() {
++    InputMovie::PadInput in;
++    if (!InputMovie::GetStudioFrame(static_cast<u32>(row), static_cast<u32>(pad), &in))
++      return;
++
++    in.axes[static_cast<size_t>(axis)] = static_cast<u8>(value);
++    InputMovie::StudioSetFrame(static_cast<u32>(row), static_cast<u32>(pad), in);
++  });
++}
++
++void TASStudioWindow::onInsertFrames()
++{
++  const std::vector<int> rows = selectedRows();
++  const u32 at = rows.empty() ? m_model->status().current_frame : static_cast<u32>(rows.front());
++  const u32 count = rows.empty() ? 1u : static_cast<u32>(rows.size());
++  Host::RunOnCoreThread([at, count]() { InputMovie::StudioInsertFrames(at, count); });
++}
++
++void TASStudioWindow::onDeleteFrames()
++{
++  const std::vector<int> rows = selectedRows();
++  if (rows.empty())
++    return;
++
++  // The selection is normally one contiguous block; delete from the end so that row numbers stay valid.
++  std::vector<std::pair<u32, u32>> ranges;
++  for (const int row : rows)
++  {
++    if (!ranges.empty() && ranges.back().first + ranges.back().second == static_cast<u32>(row))
++      ranges.back().second++;
++    else
++      ranges.push_back({static_cast<u32>(row), 1u});
++  }
++
++  Host::RunOnCoreThread([ranges]() {
++    for (auto it = ranges.rbegin(); it != ranges.rend(); ++it)
++      InputMovie::StudioDeleteFrames(it->first, it->second);
++  });
++}
++
++// ---- markers / branches ---------------------------------------------------------------------------------------------
++
++void TASStudioWindow::onAddMarker()
++{
++  const std::vector<int> rows = selectedRows();
++  const u32 frame = rows.empty() ? m_model->status().current_frame : static_cast<u32>(rows.front());
++
++  QString initial;
++  for (const InputMovie::StudioMarker& m : InputMovie::GetStudioMarkers())
++  {
++    if (m.frame == frame)
++      initial = QString::fromStdString(m.text);
++  }
++
++  bool ok = false;
++  const QString text =
++    QInputDialog::getText(this, tr("Marker"), tr("Text for the marker at frame %1:").arg(frame), QLineEdit::Normal,
++                          initial, &ok);
++  if (!ok)
++    return;
++
++  Host::RunOnCoreThread([frame, text = text.toStdString()]() { InputMovie::StudioSetMarker(frame, text); });
++}
++
++void TASStudioWindow::onRemoveMarker()
++{
++  QTreeWidgetItem* item = m_markers->currentItem();
++  if (!item)
++    return;
++
++  const u32 frame = item->text(0).toUInt();
++  Host::RunOnCoreThread([frame]() { InputMovie::StudioSetMarker(frame, std::string()); });
++}
++
++void TASStudioWindow::onMarkerActivated(QTreeWidgetItem* item)
++{
++  const u32 frame = item->text(0).toUInt();
++  requestCoreCall([frame](Error* error) { return InputMovie::StudioSeek(frame, error); });
++}
++
++void TASStudioWindow::onAddBranch()
++{
++  bool ok = false;
++  const QString text = QInputDialog::getText(this, tr("Branch"),
++                                             tr("Name for the branch at frame %1:").arg(m_model->status().current_frame),
++                                             QLineEdit::Normal, QString(), &ok);
++  if (!ok)
++    return;
++
++  Host::RunOnCoreThread([text = text.toStdString()]() { InputMovie::StudioAddBranch(text); });
++}
++
++void TASStudioWindow::onLoadBranch()
++{
++  QTreeWidgetItem* item = m_branches->currentItem();
++  if (!item)
++    return;
++
++  const u32 index = static_cast<u32>(m_branches->indexOfTopLevelItem(item));
++  requestCoreCall([index](Error* error) { return InputMovie::StudioLoadBranch(index, error); });
++}
++
++void TASStudioWindow::onRemoveBranch()
++{
++  QTreeWidgetItem* item = m_branches->currentItem();
++  if (!item)
++    return;
++
++  const u32 index = static_cast<u32>(m_branches->indexOfTopLevelItem(item));
++  Host::RunOnCoreThread([index]() { InputMovie::StudioRemoveBranch(index); });
++}
++
++// ---- project --------------------------------------------------------------------------------------------------------
++
++void TASStudioWindow::onNewFromPowerOn()
++{
++  requestCoreCall([](Error* error) { return InputMovie::StudioNew(true, error); });
++}
++
++void TASStudioWindow::onNewFromCurrentState()
++{
++  requestCoreCall([](Error* error) { return InputMovie::StudioNew(false, error); });
++}
++
++void TASStudioWindow::onOpenProject()
++{
++  requestCoreCall([](Error* error) { return InputMovie::StudioOpen(error); });
++}
++
++void TASStudioWindow::onSaveProject()
++{
++  requestCoreCall([](Error* error) { return InputMovie::StudioSave(error); });
++}
+diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
+new file mode 100644
+index 0000000..d533ff8
+--- /dev/null
++++ b/src/duckstation-qt/tasstudiowindow.h
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: CC-BY-NC-ND-4.0
++
++#pragma once
++
++#include "core/input_movie.h"
++
++#include <QtCore/QAbstractTableModel>
++#include <QtCore/QTimer>
++#include <QtWidgets/QCheckBox>
++#include <QtWidgets/QLabel>
++#include <QtWidgets/QMainWindow>
++#include <QtWidgets/QPushButton>
++#include <QtWidgets/QTableView>
++#include <QtWidgets/QTreeWidget>
++
++#include <functional>
++#include <vector>
++
++/// Table model of the piano roll. Reads the movie through InputMovie's thread-safe accessors, so it is safe to use on
++/// the UI thread while the emulator runs on the core thread.
++class TASPianoRollModel final : public QAbstractTableModel
++{
++  Q_OBJECT
++
++public:
++  enum class ColumnKind : u8
++  {
++    Frame,
++    Button,
++    Axis,
++  };
++
++  struct Column
++  {
++    ColumnKind kind;
++    u32 pad;    ///< Index among the recorded pads.
++    u32 index;  ///< Button bit or axis number.
++  };
++
++  explicit TASPianoRollModel(QObject* parent = nullptr);
++
++  int rowCount(const QModelIndex& parent = QModelIndex()) const override;
++  int columnCount(const QModelIndex& parent = QModelIndex()) const override;
++  QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
++  QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
++  Qt::ItemFlags flags(const QModelIndex& index) const override;
++
++  const InputMovie::StudioStatus& status() const { return m_status; }
++  Column column(int col) const { return m_columns[static_cast<size_t>(col)]; }
++
++  /// Re-reads the status. Returns true if anything visible changed.
++  bool refresh();
++
++  /// Marker frames, for highlighting.
++  void setMarkers(std::vector<InputMovie::StudioMarker> markers);
++
++  /// True if the pad of the column is a DualShock/analog pad (has stick columns).
++  static bool hasAxes(u8 controller_type);
++
++private:
++  void rebuildColumns();
++
++  InputMovie::StudioStatus m_status;
++  std::vector<Column> m_columns;
++  std::vector<InputMovie::StudioMarker> m_markers;
++  int m_rows = 0;
++};
++
++/// Piano roll view. Clicking a button cell toggles it and dragging paints the same value down the column.
++class TASPianoRollView final : public QTableView
++{
++  Q_OBJECT
++
++public:
++  explicit TASPianoRollView(QWidget* parent = nullptr);
++
++Q_SIGNALS:
++  void buttonPainted(int row, int pad, int bit, bool pressed);
++  void axisEditRequested(int row, int pad, int axis);
++  void seekRequested(int row);
++
++protected:
++  void mousePressEvent(QMouseEvent* event) override;
++  void mouseMoveEvent(QMouseEvent* event) override;
++  void mouseReleaseEvent(QMouseEvent* event) override;
++  void mouseDoubleClickEvent(QMouseEvent* event) override;
++
++private:
++  bool paintAt(const QModelIndex& index);
++
++  bool m_painting = false;
++  bool m_paint_value = false;
++  int m_paint_column = -1;
++  int m_last_row = -1;
++};
++
++class TASStudioWindow final : public QMainWindow
++{
++  Q_OBJECT
++
++public:
++  TASStudioWindow();
++  ~TASStudioWindow() override;
++
++Q_SIGNALS:
++  void closed();
++
++protected:
++  void closeEvent(QCloseEvent* event) override;
++
++private Q_SLOTS:
++  void onTimer();
++  void onPlayPause();
++  void onFrameAdvance();
++  void onFrameBack();
++  void onPreviousMarker();
++  void onNextMarker();
++  void onRecordingModeToggled(bool checked);
++  void onButtonPainted(int row, int pad, int bit, bool pressed);
++  void onAxisEditRequested(int row, int pad, int axis);
++  void onSeekRequested(int row);
++
++  void onNewFromPowerOn();
++  void onNewFromCurrentState();
++  void onOpenProject();
++  void onSaveProject();
++  void onInsertFrames();
++  void onDeleteFrames();
++
++  void onAddMarker();
++  void onRemoveMarker();
++  void onMarkerActivated(QTreeWidgetItem* item);
++  void onAddBranch();
++  void onLoadBranch();
++  void onRemoveBranch();
++
++private:
++  void createMenus();
++  QWidget* createPlaybackPanel();
++  QWidget* createBranchesPanel();
++  QWidget* createMarkersPanel();
++
++  void refreshSidePanels();
++  void updateStatusText();
++  void reportResult(bool success, const QString& error);
++  void requestCoreCall(std::function<bool(Error*)> call);
++
++  /// Selected rows, as [first, count] ranges are not needed: returns sorted unique row numbers.
++  std::vector<int> selectedRows() const;
++
++  TASPianoRollModel* m_model = nullptr;
++  TASPianoRollView* m_view = nullptr;
++  QTimer* m_timer = nullptr;
++
++  QPushButton* m_previous_marker = nullptr;
++  QPushButton* m_frame_back = nullptr;
++  QPushButton* m_play_pause = nullptr;
++  QPushButton* m_frame_advance = nullptr;
++  QPushButton* m_next_marker = nullptr;
++  QCheckBox* m_follow_cursor = nullptr;
++  QCheckBox* m_turbo_seek = nullptr;
++  QCheckBox* m_recording_mode = nullptr;
++  QTreeWidget* m_branches = nullptr;
++  QTreeWidget* m_markers = nullptr;
++  QLabel* m_status_label = nullptr;
++  QLabel* m_hint_label = nullptr;
++
++  u32 m_last_revision = ~0u;
++  u32 m_last_cursor = ~0u;
++  bool m_last_active = false;
++  bool m_updating_ui = false;
++};
