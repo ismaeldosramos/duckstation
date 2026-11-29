@@ -329,14 +329,15 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..47c56f5
+index 0000000..a1f5dab
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,1738 @@
+@@ -0,0 +1,1781 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
 +#include "controller.h"
++#include "host.h"
 +#include "settings.h"
 +#include "system.h"
 +#include "types.h"
@@ -650,7 +651,11 @@ index 0000000..47c56f5
 +
 +  FileSystem::AtomicRenamedFile fp = FileSystem::CreateAtomicRenamedFile(path, error);
 +  if (!fp)
++  {
++    // DuckStation's Win32 errors do not say which file they are about.
++    Error::AddPrefixFmt(error, "Cannot write '{}': ", path);
 +    return false;
++  }
 +
 +  // TAS Studio keeps markers and branches after the frames. Older readers ignore trailing data.
 +  std::vector<u8> trailer;
@@ -694,7 +699,10 @@ index 0000000..47c56f5
 +  }
 +
 +  if (!FileSystem::CommitAtomicRenamedFile(fp, error))
++  {
++    Error::AddPrefixFmt(error, "Cannot finish writing '{}': ", path);
 +    return false;
++  }
 +
 +  s_state.frames_since_save = 0;
 +  return true;
@@ -711,7 +719,13 @@ index 0000000..47c56f5
 +  System::FlushSaveStates(); // state files are written asynchronously
 +  const std::string from = from_movie + ".sav";
 +  const std::string to = to_movie + ".sav";
-+  return FileSystem::CopyFilePath(from.c_str(), to.c_str(), true, error);
++  if (!FileSystem::CopyFilePath(from.c_str(), to.c_str(), true, error))
++  {
++    Error::AddPrefixFmt(error, "Cannot copy the start state '{}' to '{}': ", from, to);
++    return false;
++  }
++
++  return true;
 +}
 +
 +void StopInternal(bool save, bool announce = true)
@@ -818,7 +832,10 @@ index 0000000..47c56f5
 +{
 +  std::optional<DynamicHeapArray<u8>> data = FileSystem::ReadBinaryFile(path.c_str(), error);
 +  if (!data.has_value())
++  {
++    Error::AddPrefixFmt(error, "Cannot read '{}': ", path);
 +    return false;
++  }
 +
 +  FileHeader header;
 +  if (data->size() < sizeof(header))
@@ -1672,11 +1689,22 @@ index 0000000..47c56f5
 +  s_state.serial = System::GetGameSerial();
 +  s_state.settings_hash = ComputeSettingsHash();
 +
++  // Nothing is written until the first save, so a folder that cannot be checked right now is not fatal. Say what is
++  // wrong instead of failing, the real problem (if any) is reported with the full path when saving.
 +  const std::string movie_directory(Path::GetDirectory(s_state.path));
-+  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), true, error))
++  if (!movie_directory.empty())
 +  {
-+    s_state = MovieState();
-+    return false;
++    Error folder_error;
++    if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), true, &folder_error))
++    {
++      WARNING_LOG("Cannot access '{}': {}", movie_directory, folder_error.GetDescription());
++      Host::AddKeyedOSDMessage(
++        OSDMessageType::Warning, "InputMovieFolder",
++        fmt::format(TRANSLATE_FS("InputMovie", "Cannot access the folder '{}' right now: {}. The project stays in "
++                                               "memory until it is saved; use File > Save As to choose a folder "
++                                               "that works."),
++                    movie_directory, folder_error.GetDescription()));
++    }
 +  }
 +
 +  if (FileSystem::FileExists(s_state.path.c_str()))
@@ -1694,7 +1722,19 @@ index 0000000..47c56f5
 +  else
 +  {
 +    s_state.flags |= FLAG_FROM_STATE;
-+    if (!System::SaveState(s_state.path + ".sav", error, true, false))
++
++    // The state is written in the background, so a failure has to be reported from the callback.
++    const std::string state_path = s_state.path + ".sav";
++    if (!System::SaveState(state_path, error, true, false, [state_path](bool success, const Error& save_error) {
++          if (!success)
++          {
++            Host::RunOnCoreThread([state_path, text = save_error.GetDescription()]() {
++              Host::AddKeyedOSDMessage(OSDMessageType::Error, "InputMovieStartState",
++                                       fmt::format(TRANSLATE_FS("InputMovie", "Could not save the start state '{}': {}"),
++                                                   state_path, text));
++            });
++          }
++        }))
 +    {
 +      s_state = MovieState();
 +      s_studio = StudioData();
@@ -1767,7 +1807,10 @@ index 0000000..47c56f5
 +
 +  const std::string directory(Path::GetDirectory(path));
 +  if (!directory.empty() && !FileSystem::EnsureDirectoryExists(directory.c_str(), true, error))
++  {
++    Error::AddPrefixFmt(error, "Cannot use the folder '{}': ", directory);
 +    return false;
++  }
 +
 +  if ((s_state.flags & FLAG_FROM_STATE) && !CopyStartState(s_state.path, path, error))
 +    return false;
@@ -2506,10 +2549,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..ea57232
+index 0000000..2f25bd0
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1124 @@
+@@ -0,0 +1,1135 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -3547,9 +3590,18 @@ index 0000000..ea57232
 +                                  tr("TAS Studio - %1").arg(QDir::toNativeSeparators(path)));
 +}
 +
++// DuckStation uses native separators internally (backslashes on Windows), Qt dialogs return forward slashes.
++static std::string toCorePath(const QString& path)
++{
++  return QDir::toNativeSeparators(path).toStdString();
++}
++
 +void TASStudioWindow::newProject(bool from_reset, const QString& path)
 +{
-+  const std::string utf8 = path.toStdString();
++  // Qt creates folders reliably on every platform (also on external drives), so do it here before the core needs it.
++  QDir().mkpath(QFileInfo(path).absolutePath());
++
++  const std::string utf8 = toCorePath(path);
 +  requestCoreCall([from_reset, utf8](Error* error) { return InputMovie::StudioNew(from_reset, error, utf8); },
 +                  [this, path]() {
 +                    rememberProject(path);
@@ -3559,7 +3611,7 @@ index 0000000..ea57232
 +
 +void TASStudioWindow::openProject(const QString& path)
 +{
-+  const std::string utf8 = path.toStdString();
++  const std::string utf8 = toCorePath(path);
 +  requestCoreCall([utf8](Error* error) { return InputMovie::StudioOpen(error, utf8); },
 +                  [this, path]() {
 +                    rememberProject(path);
@@ -3569,7 +3621,9 @@ index 0000000..ea57232
 +
 +void TASStudioWindow::saveProjectAs(const QString& path)
 +{
-+  const std::string utf8 = path.toStdString();
++  QDir().mkpath(QFileInfo(path).absolutePath());
++
++  const std::string utf8 = toCorePath(path);
 +  requestCoreCall([utf8](Error* error) { return InputMovie::StudioSaveAs(utf8, error); }, [this, path]() {
 +    rememberProject(path);
 +    statusBar()->showMessage(tr("Saved: %1").arg(QDir::toNativeSeparators(path)), 6000);
