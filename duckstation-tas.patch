@@ -329,10 +329,10 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..1e0735d
+index 0000000..47c56f5
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,1646 @@
+@@ -0,0 +1,1738 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -361,6 +361,7 @@ index 0000000..1e0735d
 +#include <cerrno>
 +#include <cstdio>
 +#include <cstring>
++#include <ctime>
 +#include <iterator>
 +#include <limits>
 +#include <map>
@@ -630,7 +631,7 @@ index 0000000..1e0735d
 +  }
 +}
 +
-+bool SaveToDisk(Error* error)
++bool SaveToDiskAs(const std::string& path, Error* error)
 +{
 +  // The provisional frame of a recording was never executed, so it is not part of the movie.
 +  const u32 frame_count = FrameCount() - ((s_state.mode == Mode::Recording && FrameCount() > 0) ? 1 : 0);
@@ -647,7 +648,7 @@ index 0000000..1e0735d
 +  header.pad_types = s_state.pad_types;
 +  std::strncpy(header.serial.data(), s_state.serial.c_str(), header.serial.size() - 1);
 +
-+  FileSystem::AtomicRenamedFile fp = FileSystem::CreateAtomicRenamedFile(s_state.path, error);
++  FileSystem::AtomicRenamedFile fp = FileSystem::CreateAtomicRenamedFile(path, error);
 +  if (!fp)
 +    return false;
 +
@@ -697,6 +698,20 @@ index 0000000..1e0735d
 +
 +  s_state.frames_since_save = 0;
 +  return true;
++}
++
++bool SaveToDisk(Error* error)
++{
++  return SaveToDiskAs(s_state.path, error);
++}
++
++/// Copies the start state of a state-based movie next to a new movie file.
++bool CopyStartState(const std::string& from_movie, const std::string& to_movie, Error* error)
++{
++  System::FlushSaveStates(); // state files are written asynchronously
++  const std::string from = from_movie + ".sav";
++  const std::string to = to_movie + ".sav";
++  return FileSystem::CopyFilePath(from.c_str(), to.c_str(), true, error);
 +}
 +
 +void StopInternal(bool save, bool announce = true)
@@ -1027,7 +1042,7 @@ index 0000000..1e0735d
 +  s_state.settings_hash = ComputeSettingsHash();
 +
 +  const std::string movie_directory(Path::GetDirectory(s_state.path));
-+  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), false, error))
++  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), true, error))
 +  {
 +    s_state = MovieState();
 +    return false;
@@ -1638,7 +1653,7 @@ index 0000000..1e0735d
 +  return list;
 +}
 +
-+bool StudioNew(bool from_reset, Error* error)
++bool StudioNew(bool from_reset, Error* error, const std::string& path)
 +{
 +  if (!CanStart(error))
 +    return false;
@@ -1653,12 +1668,12 @@ index 0000000..1e0735d
 +    return false;
 +  }
 +
-+  s_state.path = GetMoviePath();
++  s_state.path = path.empty() ? GetMoviePath() : path;
 +  s_state.serial = System::GetGameSerial();
 +  s_state.settings_hash = ComputeSettingsHash();
 +
 +  const std::string movie_directory(Path::GetDirectory(s_state.path));
-+  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), false, error))
++  if (!FileSystem::EnsureDirectoryExists(movie_directory.c_str(), true, error))
 +  {
 +    s_state = MovieState();
 +    return false;
@@ -1692,7 +1707,7 @@ index 0000000..1e0735d
 +  return true;
 +}
 +
-+bool StudioOpen(Error* error)
++bool StudioOpen(Error* error, const std::string& path)
 +{
 +  if (!CanStart(error))
 +    return false;
@@ -1700,7 +1715,7 @@ index 0000000..1e0735d
 +  MovieState loaded;
 +  std::vector<StudioMarker> markers;
 +  std::vector<BranchData> branches;
-+  if (!LoadMovieFile(GetMoviePath(), &loaded, &markers, &branches, error))
++  if (!LoadMovieFile(path.empty() ? GetMoviePath() : path, &loaded, &markers, &branches, error))
 +    return false;
 +
 +  StopInternal(true);
@@ -1731,6 +1746,83 @@ index 0000000..1e0735d
 +  }
 +
 +  return SaveToDisk(error);
++}
++
++bool StudioSaveAs(const std::string& path, Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  if (path.empty())
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "No file name was given."));
++    return false;
++  }
++
++  if (path == s_state.path)
++    return SaveToDisk(error);
++
++  const std::string directory(Path::GetDirectory(path));
++  if (!directory.empty() && !FileSystem::EnsureDirectoryExists(directory.c_str(), true, error))
++    return false;
++
++  if ((s_state.flags & FLAG_FROM_STATE) && !CopyStartState(s_state.path, path, error))
++    return false;
++
++  if (!SaveToDiskAs(path, error))
++    return false;
++
++  {
++    std::lock_guard lock(s_mutex);
++    s_state.path = path;
++    Touch();
++  }
++  return true;
++}
++
++bool StudioSaveBackup(std::string* backup_path, Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  const std::time_t now = std::time(nullptr);
++  std::tm local = {};
++#ifdef _WIN32
++  localtime_s(&local, &now);
++#else
++  localtime_r(&now, &local);
++#endif
++  char stamp[32];
++  std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
++
++  const std::string directory(Path::GetDirectory(s_state.path));
++  const std::string name = fmt::format("{}-backup-{}.dstm", Path::GetFileTitle(s_state.path), stamp);
++  const std::string path = directory.empty() ? name : Path::Combine(directory, name);
++
++  if ((s_state.flags & FLAG_FROM_STATE) && !CopyStartState(s_state.path, path, error))
++    return false;
++
++  // SaveToDiskAs() resets the autosave counter, which is harmless here.
++  if (!SaveToDiskAs(path, error))
++    return false;
++
++  *backup_path = path;
++  return true;
++}
++
++std::string GetStudioPath()
++{
++  if (!s_studio_active.load(std::memory_order_acquire))
++    return std::string();
++
++  std::lock_guard lock(s_mutex);
++  return s_state.path;
 +}
 +
 +void StudioClose(bool save)
@@ -1981,10 +2073,10 @@ index 0000000..1e0735d
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..ac3cc7e
+index 0000000..72faa51
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,146 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -2099,10 +2191,21 @@ index 0000000..ac3cc7e
 +std::vector<StudioMarker> GetStudioMarkers();
 +std::vector<StudioMarker> GetStudioBranches(); ///< frame = frame the branch was taken at.
 +
-+/// Creates a new project (movie) for the running game, or opens the existing one. The emulator is left paused.
-+bool StudioNew(bool from_reset, Error* error);
-+bool StudioOpen(Error* error);
++/// Creates a new project (movie) for the running game, or opens an existing one. The emulator is left paused.
++/// An empty path means the default location (<DataRoot>/movies/<serial>.dstm); any other path, for example on an
++/// external drive, can be used. A project that starts from a state keeps that state in "<path>.sav" next to it.
++bool StudioNew(bool from_reset, Error* error, const std::string& path = std::string());
++bool StudioOpen(Error* error, const std::string& path = std::string());
 +bool StudioSave(Error* error);
++
++/// Writes the project to a new location and continues working there.
++bool StudioSaveAs(const std::string& path, Error* error);
++
++/// Writes a timestamped copy next to the project and returns its path. The project itself is not changed.
++bool StudioSaveBackup(std::string* backup_path, Error* error);
++
++/// Path of the open project (empty if none). Any thread.
++std::string GetStudioPath();
 +void StudioClose(bool save);
 +
 +void StudioSetFrame(u32 frame, u32 pad_index, const PadInput& input);
@@ -2403,10 +2506,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..ced393f
+index 0000000..ea57232
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,1124 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -2417,16 +2520,22 @@ index 0000000..ced393f
 +
 +#include "common/error.h"
 +
++#include <QtCore/QDir>
++#include <QtCore/QFileInfo>
 +#include <QtCore/QPointer>
++#include <QtCore/QSettings>
++#include <QtCore/QStandardPaths>
 +#include <QtGui/QBrush>
 +#include <QtGui/QColor>
 +#include <QtGui/QFont>
 +#include <QtGui/QMouseEvent>
 +#include <QtGui/QAction>
++#include <QtWidgets/QFileDialog>
 +#include <QtWidgets/QGroupBox>
 +#include <QtWidgets/QHBoxLayout>
 +#include <QtWidgets/QHeaderView>
 +#include <QtWidgets/QInputDialog>
++#include <QtWidgets/QMenu>
 +#include <QtWidgets/QMenuBar>
 +#include <QtWidgets/QMessageBox>
 +#include <QtWidgets/QSplitter>
@@ -2434,6 +2543,7 @@ index 0000000..ced393f
 +#include <QtWidgets/QVBoxLayout>
 +
 +#include <algorithm>
++#include <memory>
 +#include <set>
 +
 +#include "moc_tasstudiowindow.cpp"
@@ -2867,13 +2977,23 @@ index 0000000..ced393f
 +void TASStudioWindow::createMenus()
 +{
 +  QMenu* file = menuBar()->addMenu(tr("&File"));
-+  file->addAction(tr("New Project From Power-On"), this, &TASStudioWindow::onNewFromPowerOn);
-+  file->addAction(tr("New Project From Current State"), this, &TASStudioWindow::onNewFromCurrentState);
-+  file->addAction(tr("Open Project"), this, &TASStudioWindow::onOpenProject);
++  file->addAction(tr("&New..."), QKeySequence::New, this, [this]() { onNewProject(true); });
++
++  QMenu* new_from = file->addMenu(tr("New &From"));
++  new_from->addAction(tr("Power-On..."), this, [this]() { onNewProject(true); });
++  new_from->addAction(tr("Current State..."), this, [this]() { onNewProject(false); });
++
++  file->addAction(tr("&Open..."), QKeySequence::Open, this, &TASStudioWindow::onOpenProject);
++  file->addAction(tr("&Save"), QKeySequence::Save, this, &TASStudioWindow::onSaveProject);
++  file->addAction(tr("Save &As..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), this,
++                  &TASStudioWindow::onSaveProjectAs);
 +  file->addSeparator();
-+  file->addAction(tr("Save Project"), QKeySequence::Save, this, &TASStudioWindow::onSaveProject);
++  file->addAction(tr("Save &Backup"), this, &TASStudioWindow::onSaveBackup);
 +  file->addSeparator();
-+  file->addAction(tr("Close"), this, &QWidget::close);
++  m_recent_menu = file->addMenu(tr("&Recent"));
++  connect(m_recent_menu, &QMenu::aboutToShow, this, &TASStudioWindow::rebuildRecentMenu);
++  file->addSeparator();
++  file->addAction(tr("&Close"), this, &QWidget::close);
 +
 +  QMenu* edit = menuBar()->addMenu(tr("&Edit"));
 +  edit->addAction(tr("Insert Frame(s) Above Selection"), QKeySequence(Qt::Key_Insert), this,
@@ -3015,20 +3135,26 @@ index 0000000..ced393f
 +  QMessageBox::warning(this, tr("TAS Studio"), error);
 +}
 +
-+void TASStudioWindow::requestCoreCall(std::function<bool(Error*)> call)
++void TASStudioWindow::requestCoreCall(std::function<bool(Error*)> call, std::function<void()> on_success)
 +{
-+  Host::RunOnCoreThread([window = QPointer<TASStudioWindow>(this), call = std::move(call)]() {
++  Host::RunOnCoreThread([window = QPointer<TASStudioWindow>(this), call = std::move(call),
++                         on_success = std::move(on_success)]() {
 +    Error error;
 +    const bool ok = call(&error);
-+    if (!ok && window)
-+    {
-+      QMetaObject::invokeMethod(
-+        window.data(), [window, text = QString::fromStdString(error.GetDescription())]() {
-+          if (window)
-+            window->reportResult(false, text);
-+        },
-+        Qt::QueuedConnection);
-+    }
++    if (!window)
++      return;
++
++    QMetaObject::invokeMethod(
++      window.data(),
++      [window, ok, on_success, text = QString::fromStdString(error.GetDescription())]() {
++        if (!window)
++          return;
++        if (!ok)
++          window->reportResult(false, text);
++        else if (on_success)
++          on_success();
++      },
++      Qt::QueuedConnection);
 +  });
 +}
 +
@@ -3044,6 +3170,7 @@ index 0000000..ced393f
 +
 +void TASStudioWindow::onTimer()
 +{
++  updateTitle(QString::fromStdString(InputMovie::GetStudioPath()));
 +  m_model->setMarkers(InputMovie::GetStudioMarkers());
 +  const bool changed = m_model->refresh();
 +  const InputMovie::StudioStatus& st = m_model->status();
@@ -3356,31 +3483,163 @@ index 0000000..ced393f
 +
 +// ---- project --------------------------------------------------------------------------------------------------------
 +
-+void TASStudioWindow::onNewFromPowerOn()
++static QString projectFilter()
 +{
-+  requestCoreCall([](Error* error) { return InputMovie::StudioNew(true, error); });
++  return QObject::tr("TAS Studio projects (*.dstm);;All files (*)");
 +}
 +
-+void TASStudioWindow::onNewFromCurrentState()
++QString TASStudioWindow::startDirectory() const
 +{
-+  requestCoreCall([](Error* error) { return InputMovie::StudioNew(false, error); });
++  QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++  const QString last = settings.value(QStringLiteral("lastDirectory")).toString();
++  if (!last.isEmpty() && QDir(last).exists())
++    return last;
++
++  return QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
++}
++
++void TASStudioWindow::rememberProject(const QString& path)
++{
++  QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++  settings.setValue(QStringLiteral("lastDirectory"), QFileInfo(path).absolutePath());
++
++  QStringList recent = settings.value(QStringLiteral("recent")).toStringList();
++  recent.removeAll(path);
++  recent.prepend(path);
++  while (recent.size() > 10)
++    recent.removeLast();
++  settings.setValue(QStringLiteral("recent"), recent);
++}
++
++void TASStudioWindow::rebuildRecentMenu()
++{
++  m_recent_menu->clear();
++
++  QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++  const QStringList recent = settings.value(QStringLiteral("recent")).toStringList();
++  for (const QString& path : recent)
++  {
++    QAction* action = m_recent_menu->addAction(QDir::toNativeSeparators(path));
++    connect(action, &QAction::triggered, this, [this, path]() { openProject(path); });
++  }
++
++  if (recent.isEmpty())
++  {
++    m_recent_menu->addAction(tr("(none)"))->setEnabled(false);
++  }
++  else
++  {
++    m_recent_menu->addSeparator();
++    m_recent_menu->addAction(tr("Clear List"), this, []() {
++      QSettings s(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++      s.remove(QStringLiteral("recent"));
++    });
++  }
++}
++
++void TASStudioWindow::updateTitle(const QString& path)
++{
++  if (path == m_last_path)
++    return;
++
++  m_last_path = path;
++  setWindowTitle(path.isEmpty() ? tr("TAS Studio") :
++                                  tr("TAS Studio - %1").arg(QDir::toNativeSeparators(path)));
++}
++
++void TASStudioWindow::newProject(bool from_reset, const QString& path)
++{
++  const std::string utf8 = path.toStdString();
++  requestCoreCall([from_reset, utf8](Error* error) { return InputMovie::StudioNew(from_reset, error, utf8); },
++                  [this, path]() {
++                    rememberProject(path);
++                    statusBar()->showMessage(tr("New project: %1").arg(QDir::toNativeSeparators(path)), 6000);
++                  });
++}
++
++void TASStudioWindow::openProject(const QString& path)
++{
++  const std::string utf8 = path.toStdString();
++  requestCoreCall([utf8](Error* error) { return InputMovie::StudioOpen(error, utf8); },
++                  [this, path]() {
++                    rememberProject(path);
++                    statusBar()->showMessage(tr("Opened: %1").arg(QDir::toNativeSeparators(path)), 6000);
++                  });
++}
++
++void TASStudioWindow::saveProjectAs(const QString& path)
++{
++  const std::string utf8 = path.toStdString();
++  requestCoreCall([utf8](Error* error) { return InputMovie::StudioSaveAs(utf8, error); }, [this, path]() {
++    rememberProject(path);
++    statusBar()->showMessage(tr("Saved: %1").arg(QDir::toNativeSeparators(path)), 6000);
++  });
++}
++
++void TASStudioWindow::onNewProject(bool from_reset)
++{
++  QString path = QFileDialog::getSaveFileName(this, from_reset ? tr("New Project From Power-On") :
++                                                                 tr("New Project From Current State"),
++                                              QDir(startDirectory()).filePath(tr("project.dstm")), projectFilter());
++  if (path.isEmpty())
++    return;
++
++  if (QFileInfo(path).suffix().isEmpty())
++    path += QStringLiteral(".dstm");
++
++  newProject(from_reset, path);
 +}
 +
 +void TASStudioWindow::onOpenProject()
 +{
-+  requestCoreCall([](Error* error) { return InputMovie::StudioOpen(error); });
++  const QString path = QFileDialog::getOpenFileName(this, tr("Open Project"), startDirectory(), projectFilter());
++  if (!path.isEmpty())
++    openProject(path);
 +}
 +
 +void TASStudioWindow::onSaveProject()
 +{
-+  requestCoreCall([](Error* error) { return InputMovie::StudioSave(error); });
++  requestCoreCall([](Error* error) { return InputMovie::StudioSave(error); }, [this]() {
++    statusBar()->showMessage(tr("Saved: %1").arg(QDir::toNativeSeparators(QString::fromStdString(
++                               InputMovie::GetStudioPath()))),
++                             6000);
++  });
++}
++
++void TASStudioWindow::onSaveProjectAs()
++{
++  const QString current = QString::fromStdString(InputMovie::GetStudioPath());
++  if (current.isEmpty())
++  {
++    reportResult(false, tr("No project is open."));
++    return;
++  }
++
++  QString path = QFileDialog::getSaveFileName(this, tr("Save Project As"), current, projectFilter());
++  if (path.isEmpty())
++    return;
++
++  if (QFileInfo(path).suffix().isEmpty())
++    path += QStringLiteral(".dstm");
++
++  saveProjectAs(path);
++}
++
++void TASStudioWindow::onSaveBackup()
++{
++  auto backup = std::make_shared<std::string>();
++  requestCoreCall([backup](Error* error) { return InputMovie::StudioSaveBackup(backup.get(), error); },
++                  [this, backup]() {
++                    statusBar()->showMessage(
++                      tr("Backup saved: %1").arg(QDir::toNativeSeparators(QString::fromStdString(*backup))), 8000);
++                  });
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..d533ff8
+index 0000000..4b0dd9c
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,190 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -3391,6 +3650,7 @@ index 0000000..d533ff8
 +#include <QtCore/QTimer>
 +#include <QtWidgets/QCheckBox>
 +#include <QtWidgets/QLabel>
++#include <QtWidgets/QMenu>
 +#include <QtWidgets/QMainWindow>
 +#include <QtWidgets/QPushButton>
 +#include <QtWidgets/QTableView>
@@ -3485,6 +3745,15 @@ index 0000000..d533ff8
 +  TASStudioWindow();
 +  ~TASStudioWindow() override;
 +
++  /// Opens a project file. Also used by File > Recent.
++  void openProject(const QString& path);
++
++  /// Starts a new project that is saved to the given file (any folder or drive).
++  void newProject(bool from_reset, const QString& path);
++
++  /// Saves the project under a new name and continues there.
++  void saveProjectAs(const QString& path);
++
 +Q_SIGNALS:
 +  void closed();
 +
@@ -3503,10 +3772,11 @@ index 0000000..d533ff8
 +  void onAxisEditRequested(int row, int pad, int axis);
 +  void onSeekRequested(int row);
 +
-+  void onNewFromPowerOn();
-+  void onNewFromCurrentState();
++  void onNewProject(bool from_reset);
 +  void onOpenProject();
 +  void onSaveProject();
++  void onSaveProjectAs();
++  void onSaveBackup();
 +  void onInsertFrames();
 +  void onDeleteFrames();
 +
@@ -3523,10 +3793,15 @@ index 0000000..d533ff8
 +  QWidget* createBranchesPanel();
 +  QWidget* createMarkersPanel();
 +
++  void rebuildRecentMenu();
++  void rememberProject(const QString& path);
++  QString startDirectory() const;
++  void updateTitle(const QString& path);
++
 +  void refreshSidePanels();
 +  void updateStatusText();
 +  void reportResult(bool success, const QString& error);
-+  void requestCoreCall(std::function<bool(Error*)> call);
++  void requestCoreCall(std::function<bool(Error*)> call, std::function<void()> on_success = {});
 +
 +  /// Selected rows, as [first, count] ranges are not needed: returns sorted unique row numbers.
 +  std::vector<int> selectedRows() const;
@@ -3534,6 +3809,8 @@ index 0000000..d533ff8
 +  TASPianoRollModel* m_model = nullptr;
 +  TASPianoRollView* m_view = nullptr;
 +  QTimer* m_timer = nullptr;
++  QMenu* m_recent_menu = nullptr;
++  QString m_last_path;
 +
 +  QPushButton* m_previous_marker = nullptr;
 +  QPushButton* m_frame_back = nullptr;
