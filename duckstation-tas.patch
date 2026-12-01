@@ -329,15 +329,16 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..a1f5dab
+index 0000000..9c7f3ca
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,1781 @@
+@@ -0,0 +1,1983 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
 +#include "controller.h"
 +#include "host.h"
++#include "memory_card_image.h"
 +#include "settings.h"
 +#include "system.h"
 +#include "types.h"
@@ -443,7 +444,9 @@ index 0000000..a1f5dab
 +// TAS Studio data. Protected by s_mutex wherever the UI thread can observe it (see GetStudioStatus()).
 +constexpr u32 MAX_GREENZONE_STATES = 96;
 +constexpr u32 DEFAULT_STATE_INTERVAL = 60;
-+constexpr u32 TRAILER_MAGIC = 0x58545344; // "DSTX"
++constexpr u32 TRAILER_MAGIC = 0x58545344; // "DSTX": markers and branches
++constexpr u32 EXTRA_MAGIC = 0x59545344;   // "DSTY": memory cards and desync checkpoints
++constexpr u32 HASH_INTERVAL = 16;         // frames between desync checkpoints
 +
 +struct BranchData
 +{
@@ -452,8 +455,21 @@ index 0000000..a1f5dab
 +  std::vector<PadEntry> entries;
 +};
 +
++/// Memory card contents at the start of a project. A project plays back from its own copies, never from the user's
++/// cards, so the start is always identical.
++struct CardStart
++{
++  bool present = false;
++  std::vector<u8> image;
++};
++
 +struct StudioData
 +{
++  std::array<CardStart, NUM_CONTROLLER_AND_CARD_PORTS> start_cards;
++  bool cards_known = false;   ///< false for projects made before cards were stored
++  bool cards_swapped = false; ///< the user's cards are currently replaced by temporary ones
++  std::vector<u64> hashes;    ///< Hash of main RAM before frame k * HASH_INTERVAL.
++  u32 desync_frame = NO_FRAME;
 +  bool recording_mode = false;
 +  bool seek_turbo = true;
 +  bool turbo_overridden = false;
@@ -686,6 +702,25 @@ index 0000000..a1f5dab
 +      const u8* raw = reinterpret_cast<const u8*>(b.entries.data());
 +      trailer.insert(trailer.end(), raw, raw + b.entries.size() * sizeof(PadEntry));
 +    }
++
++    // Memory cards the project starts with, and the desync checkpoints.
++    put_u32(EXTRA_MAGIC);
++    u32 card_mask = 0;
++    for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++      card_mask |= s_studio.start_cards[slot].present ? (1u << slot) : 0u;
++    put_u32(card_mask);
++    for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++    {
++      if (card_mask & (1u << slot))
++        trailer.insert(trailer.end(), s_studio.start_cards[slot].image.begin(), s_studio.start_cards[slot].image.end());
++    }
++    put_u32(HASH_INTERVAL);
++    put_u32(static_cast<u32>(s_studio.hashes.size()));
++    for (const u64 h : s_studio.hashes)
++    {
++      put_u32(static_cast<u32>(h));
++      put_u32(static_cast<u32>(h >> 32));
++    }
 +  }
 +
 +  const size_t entry_count = static_cast<size_t>(frame_count) * s_state.pad_count;
@@ -827,8 +862,7 @@ index 0000000..a1f5dab
 +}
 +
 +/// Reads and validates a movie file against the running game and controllers. Does not touch the system.
-+bool LoadMovieFile(const std::string& path, MovieState* out, std::vector<StudioMarker>* markers,
-+                   std::vector<BranchData>* branches, Error* error)
++bool LoadMovieFile(const std::string& path, MovieState* out, StudioData* studio, Error* error)
 +{
 +  std::optional<DynamicHeapArray<u8>> data = FileSystem::ReadBinaryFile(path.c_str(), error);
 +  if (!data.has_value())
@@ -906,8 +940,7 @@ index 0000000..a1f5dab
 +    std::memcpy(out->entries.data(), data->data() + sizeof(header), out->entries.size() * sizeof(PadEntry));
 +
 +  // Optional TAS Studio trailer. A damaged trailer only loses markers and branches.
-+  markers->clear();
-+  branches->clear();
++  *studio = StudioData();
 +  size_t pos = static_cast<size_t>(entries_end);
 +  const u8* bytes = data->data();
 +  const size_t size = data->size();
@@ -938,7 +971,7 @@ index 0000000..a1f5dab
 +      {
 +        StudioMarker m;
 +        if (get_u32(&m.frame) && get_string(&m.text))
-+          markers->push_back(std::move(m));
++          studio->markers.push_back(std::move(m));
 +      }
 +    }
 +    if (ok && get_u32(&count))
@@ -959,19 +992,70 @@ index 0000000..a1f5dab
 +          if (!b.entries.empty())
 +            std::memcpy(b.entries.data(), bytes + pos, bytes_needed);
 +          pos += bytes_needed;
-+          branches->push_back(std::move(b));
++          studio->branches.push_back(std::move(b));
 +        }
 +      }
 +    }
 +    if (!ok)
 +      WARNING_LOG("Movie '{}' has a damaged marker/branch section, ignoring it.", path);
++
++    // Optional memory card / checkpoint section (projects made by newer versions).
++    u32 extra = 0;
++    if (ok && pos + 4 <= size && get_u32(&extra) && extra == EXTRA_MAGIC)
++    {
++      u32 card_mask = 0;
++      bool good = get_u32(&card_mask);
++      for (u32 slot = 0; good && slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++      {
++        if (!(card_mask & (1u << slot)))
++          continue;
++
++        constexpr size_t card_size = MemoryCardImage::DATA_SIZE;
++        if (card_size > size - pos)
++        {
++          good = false;
++          break;
++        }
++        studio->start_cards[slot].present = true;
++        studio->start_cards[slot].image.assign(bytes + pos, bytes + pos + card_size);
++        pos += card_size;
++      }
++
++      u32 interval = 0, count = 0;
++      if (good && get_u32(&interval) && get_u32(&count) && static_cast<u64>(count) * 8 <= size - pos)
++      {
++        std::vector<u64> hashes;
++        for (u32 i = 0; i < count; i++)
++        {
++          u32 lo = 0, hi = 0;
++          get_u32(&lo);
++          get_u32(&hi);
++          hashes.push_back(lo | (static_cast<u64>(hi) << 32));
++        }
++        if (interval == HASH_INTERVAL)
++          studio->hashes = std::move(hashes);
++        studio->cards_known = true;
++      }
++      else
++      {
++        good = false;
++      }
++
++      if (!good)
++      {
++        WARNING_LOG("Movie '{}' has a damaged memory card section, ignoring it.", path);
++        for (CardStart& c : studio->start_cards)
++          c = CardStart();
++        studio->cards_known = false;
++      }
++    }
 +  }
 +
 +  return true;
 +}
 +
 +/// Puts the system at the start of s_state's movie (power-on or its start state). s_state must be filled in.
-+bool EnterStartState(Error* error)
++bool EnterStartState(Error* error, bool studio = false)
 +{
 +  s_state.busy = true;
 +  ScopedGuard busy_guard([]() { s_state.busy = false; });
@@ -980,6 +1064,13 @@ index 0000000..a1f5dab
 +  {
 +    const std::string sidecar = s_state.path + ".sav";
 +    System::FlushSaveStates();
++
++    // A project owns its memory cards, so the state's card data has to be loaded as it is. Without this DuckStation
++    // compares it with the user's card and simulates unplugging and replugging it when they differ.
++    const bool old_load_devices = g_settings.load_devices_from_save_states;
++    g_settings.load_devices_from_save_states = old_load_devices || studio;
++    ScopedGuard devices_guard([old_load_devices]() { g_settings.load_devices_from_save_states = old_load_devices; });
++
 +    Error load_error;
 +    if (!System::LoadState(sidecar.c_str(), &load_error, false, true).value_or(false))
 +    {
@@ -1108,9 +1199,8 @@ index 0000000..a1f5dab
 +    return false;
 +
 +  MovieState loaded;
-+  std::vector<StudioMarker> markers;
-+  std::vector<BranchData> branches;
-+  if (!LoadMovieFile(GetMoviePath(), &loaded, &markers, &branches, error))
++  StudioData unused;
++  if (!LoadMovieFile(GetMoviePath(), &loaded, &unused, error))
 +    return false;
 +
 +  StopInternal(true);
@@ -1403,6 +1493,14 @@ index 0000000..a1f5dab
 +{
 +  s_studio.greenzone.erase(s_studio.greenzone.upper_bound(frame), s_studio.greenzone.end());
 +  s_studio.valid_frames = std::min(s_studio.valid_frames, frame);
++
++  // The checkpoint before frame k * HASH_INTERVAL does not depend on frames >= k * HASH_INTERVAL.
++  const size_t keep = static_cast<size_t>(frame / HASH_INTERVAL) + 1;
++  if (s_studio.hashes.size() > keep)
++    s_studio.hashes.resize(keep);
++
++  if (s_studio.desync_frame != NO_FRAME && frame < s_studio.desync_frame)
++    s_studio.desync_frame = NO_FRAME;
 +}
 +
 +void CaptureStateAt(u32 frame)
@@ -1495,6 +1593,74 @@ index 0000000..a1f5dab
 +    System::SetTurboEnabled(s_studio.turbo_was_enabled);
 +    s_studio.turbo_overridden = false;
 +  }
++
++  if (s_studio.cards_swapped)
++  {
++    System::RestoreMemoryCards();
++    s_studio.cards_swapped = false;
++  }
++}
++
++/// Reads the cards currently in the system as the start cards of a project.
++void CaptureSystemCards()
++{
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    CardStart& card = s_studio.start_cards[slot];
++    card = CardStart();
++    card.present = System::GetMemoryCardData(slot, &card.image);
++  }
++  s_studio.cards_known = true;
++}
++
++/// Replaces the user's memory cards with temporary copies of the project's cards.
++void SwapInProjectCards()
++{
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    const CardStart& card = s_studio.start_cards[slot];
++    System::SwapInTemporaryMemoryCard(slot, card.present ? &card.image : nullptr);
++  }
++  s_studio.cards_swapped = true;
++}
++
++/// Compares or records the RAM hash at checkpoint frames. Returns true if playback no longer matches the recording.
++bool CheckpointHash(u32 frame, bool playback)
++{
++  if (frame % HASH_INTERVAL != 0)
++    return false;
++
++  const u64 hash = System::HashMainMemory();
++  const size_t k = frame / HASH_INTERVAL;
++
++  std::lock_guard lock(s_mutex);
++  if (!playback)
++  {
++    // Recording: this is the truth from now on.
++    if (k < s_studio.hashes.size())
++      s_studio.hashes[k] = hash;
++    else if (k == s_studio.hashes.size())
++      s_studio.hashes.push_back(hash);
++    return false;
++  }
++
++  if (k < s_studio.hashes.size())
++  {
++    if (s_studio.hashes[k] == hash)
++      return false;
++
++    // Everything stored from here on belongs to the timeline that no longer happens.
++    if (s_studio.desync_frame == NO_FRAME)
++      s_studio.desync_frame = frame;
++    s_studio.hashes.resize(k);
++    s_studio.hashes.push_back(hash);
++    return true;
++  }
++
++  if (k == s_studio.hashes.size())
++    s_studio.hashes.push_back(hash); // new territory (after an edit): becomes the reference
++
++  return false;
 +}
 +
 +void StudioFrameBoundary()
@@ -1527,10 +1693,20 @@ index 0000000..a1f5dab
 +    Touch();
 +  }
 +
++  const bool out_of_sync = CheckpointHash(frame, PlaybackSemantics());
++
 +  if (s_studio.state_interval > 0 && (frame % s_studio.state_interval) == 0)
 +    CaptureStateAt(frame);
 +
-+  if (s_studio.seek_target != NO_FRAME && frame >= s_studio.seek_target)
++  if (out_of_sync)
++  {
++    s_studio.seek_target = NO_FRAME;
++    Host::AddKeyedOSDMessage(
++      OSDMessageType::Warning, "InputMovieDesync",
++      fmt::format(TRANSLATE_FS("InputMovie", "Desync: the game no longer matches the recording at frame {}."), frame));
++    FinishSeek();
++  }
++  else if (s_studio.seek_target != NO_FRAME && frame >= s_studio.seek_target)
 +  {
 +    FinishSeek();
 +  }
@@ -1609,6 +1785,14 @@ index 0000000..a1f5dab
 +    ApplyFrame(0);
 +
 +  CaptureStateAt(0);
++
++  // Checkpoint for the start itself. When opening, this catches a start that is already different.
++  if (CheckpointHash(0, !recording_mode))
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Warning, "InputMovieDesync",
++                             TRANSLATE_STR("InputMovie", "Desync: the starting point is not the one that was recorded."));
++  }
++
 +  System::PauseSystem(true);
 +  Touch();
 +}
@@ -1632,6 +1816,8 @@ index 0000000..a1f5dab
 +  st.frame_count = FrameCount();
 +  st.valid_frames = s_studio.valid_frames;
 +  st.state_count = static_cast<u32>(s_studio.greenzone.size());
++  st.desync_frame = s_studio.desync_frame;
++  st.checkpoint_count = static_cast<u32>(s_studio.hashes.size());
 +  st.pad_count = s_state.pad_count;
 +  st.pad_slots = s_state.pad_slots;
 +  st.pad_types = s_state.pad_types;
@@ -1714,6 +1900,11 @@ index 0000000..a1f5dab
 +  ScopedGuard busy_guard([]() { s_state.busy = false; });
 +  ClearPendingPresses();
 +
++  // The project gets its own copies of the memory cards: the start is then always identical, the user's card files
++  // are never written, and loading states cannot unplug and replug a card.
++  CaptureSystemCards();
++  SwapInProjectCards();
++
 +  if (from_reset)
 +  {
 +    System::ResetSystem();
@@ -1736,6 +1927,7 @@ index 0000000..a1f5dab
 +          }
 +        }))
 +    {
++      System::RestoreMemoryCards();
 +      s_state = MovieState();
 +      s_studio = StudioData();
 +      return false;
@@ -1753,19 +1945,24 @@ index 0000000..a1f5dab
 +    return false;
 +
 +  MovieState loaded;
-+  std::vector<StudioMarker> markers;
-+  std::vector<BranchData> branches;
-+  if (!LoadMovieFile(path.empty() ? GetMoviePath() : path, &loaded, &markers, &branches, error))
++  StudioData project;
++  if (!LoadMovieFile(path.empty() ? GetMoviePath() : path, &loaded, &project, error))
 +    return false;
 +
 +  StopInternal(true);
 +
 +  s_state = std::move(loaded);
-+  s_studio = StudioData();
-+  s_studio.markers = std::move(markers);
-+  s_studio.branches = std::move(branches);
-+  if (!EnterStartState(error))
++  s_studio = std::move(project);
++
++  // Play back from the project's own memory cards. A project from an older version did not store them; the cards that
++  // are in the system now are the best guess for those.
++  if (!s_studio.cards_known)
++    CaptureSystemCards();
++  SwapInProjectCards();
++
++  if (!EnterStartState(error, true))
 +  {
++    System::RestoreMemoryCards();
 +    s_state = MovieState();
 +    s_studio = StudioData();
 +    return false;
@@ -2016,8 +2213,13 @@ index 0000000..a1f5dab
 +      return false;
 +    }
 +
++    // The project owns its cards, so the state's card data is loaded as it is (no simulated unplugging).
++    const bool old_load_devices = g_settings.load_devices_from_save_states;
++    g_settings.load_devices_from_save_states = true;
 +    Error load_error;
-+    if (!System::LoadStateFromMemory(state_copy, &load_error))
++    const bool state_loaded = System::LoadStateFromMemory(state_copy, &load_error);
++    g_settings.load_devices_from_save_states = old_load_devices;
++    if (!state_loaded)
 +    {
 +      s_studio.seek_target = NO_FRAME;
 +      Error::SetString(error, fmt::format(TRANSLATE_FS("InputMovie", "Failed to load cached state: {}"),
@@ -2116,10 +2318,10 @@ index 0000000..a1f5dab
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..72faa51
+index 0000000..fadb186
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,148 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -2217,6 +2419,8 @@ index 0000000..72faa51
 +  u32 frame_count = 0;
 +  u32 valid_frames = 0;        ///< Frames [0, valid_frames) have been emulated with their current input ("green zone").
 +  u32 state_count = 0;
++  u32 desync_frame = 0xFFFFFFFF; ///< First checkpoint where playback stopped matching the recording, if any.
++  u32 checkpoint_count = 0;      ///< Number of stored desync checkpoints (0: sync cannot be verified).
 +  u32 pad_count = 0;
 +  std::array<u8, 8> pad_slots = {};
 +  std::array<u8, 8> pad_types = {};
@@ -2267,7 +2471,7 @@ index 0000000..72faa51
 +
 +} // namespace InputMovie
 diff --git a/src/core/system.cpp b/src/core/system.cpp
-index 9784f11..61e0756 100644
+index 9784f11..9069b94 100644
 --- a/src/core/system.cpp
 +++ b/src/core/system.cpp
 @@ -26,6 +26,7 @@
@@ -2297,16 +2501,17 @@ index 9784f11..61e0756 100644
    }
  }
  
-@@ -2128,6 +2134,8 @@ void System::DestroySystem()
+@@ -2128,6 +2134,9 @@ void System::DestroySystem()
    if (s_state.state == State::Shutdown)
      return;
  
 +  InputMovie::OnSystemShutdown();
++  RestoreMemoryCards(); // the user's cards must be back before the pad devices go away
 +
    if (s_state.media_capture)
      StopMediaCapture();
  
-@@ -2405,6 +2413,9 @@ void System::FrameDone()
+@@ -2405,6 +2414,9 @@ void System::FrameDone()
      InputManager::PollSources();
    }
  
@@ -2316,7 +2521,7 @@ index 9784f11..61e0756 100644
    // Frame step can still trigger exit
    CheckForAndExitExecution();
  
-@@ -3359,6 +3370,8 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
+@@ -3359,6 +3371,8 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
    if (update_display)
      GPU::UpdateDisplay(true);
  
@@ -2325,10 +2530,81 @@ index 9784f11..61e0756 100644
    return true;
  }
  
-@@ -3775,6 +3788,49 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
+@@ -3775,6 +3789,120 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
    return SaveStateDataToBuffer(buffer->state_data, &buffer->state_size, error);
  }
  
++namespace {
++struct TASCards
++{
++  std::array<std::unique_ptr<MemoryCard>, NUM_CONTROLLER_AND_CARD_PORTS> real;
++  std::array<bool, NUM_CONTROLLER_AND_CARD_PORTS> swapped = {};
++};
++TASCards s_tas_cards;
++} // namespace
++
++bool System::GetMemoryCardData(u32 slot, std::vector<u8>* data)
++{
++  const MemoryCard* card = (slot < NUM_CONTROLLER_AND_CARD_PORTS) ? Pad::GetMemoryCard(slot) : nullptr;
++  if (!card)
++    return false;
++
++  data->assign(card->GetData().begin(), card->GetData().end());
++  return true;
++}
++
++void System::SwapInTemporaryMemoryCard(u32 slot, const std::vector<u8>* data)
++{
++  if (slot >= NUM_CONTROLLER_AND_CARD_PORTS)
++    return;
++
++  if (!s_tas_cards.swapped[slot])
++  {
++    // RemoveMemoryCard() flushes pending changes of the user's card to its file first.
++    s_tas_cards.real[slot] = Pad::RemoveMemoryCard(slot);
++    s_tas_cards.swapped[slot] = true;
++  }
++
++  if (data && data->size() == MemoryCardImage::DATA_SIZE)
++  {
++    // A card without a file is never saved.
++    std::unique_ptr<MemoryCard> card = MemoryCard::Create(slot);
++    std::memcpy(card->GetData().data(), data->data(), data->size());
++    Pad::SetMemoryCard(slot, std::move(card));
++  }
++  else
++  {
++    Pad::SetMemoryCard(slot, nullptr);
++  }
++}
++
++void System::RestoreMemoryCards()
++{
++  for (u32 slot = 0; slot < NUM_CONTROLLER_AND_CARD_PORTS; slot++)
++  {
++    if (!s_tas_cards.swapped[slot])
++      continue;
++
++    Pad::SetMemoryCard(slot, std::move(s_tas_cards.real[slot]));
++    s_tas_cards.swapped[slot] = false;
++  }
++}
++
++u64 System::HashMainMemory()
++{
++  const u64* words = reinterpret_cast<const u64*>(g_bus.ram);
++  const size_t count = g_bus.ram_size / sizeof(u64);
++
++  u64 hash = 0x9E3779B97F4A7C15ull;
++  for (size_t i = 0; i < count; i++)
++  {
++    hash ^= words[i];
++    hash *= 0x100000001B3ull;
++    hash ^= hash >> 29;
++  }
++  return hash;
++}
++
 +bool System::SaveStateToMemory(std::vector<u8>* data, Error* error)
 +{
 +  if (!IsValid())
@@ -2376,10 +2652,10 @@ index 9784f11..61e0756 100644
  {
    if (IsShutdown()) [[unlikely]]
 diff --git a/src/core/system.h b/src/core/system.h
-index 1550403..9b21ea5 100644
+index 1550403..365c47f 100644
 --- a/src/core/system.h
 +++ b/src/core/system.h
-@@ -335,6 +335,11 @@ void SaveStateToSlot(bool global, s32 slot);
+@@ -335,6 +335,26 @@ void SaveStateToSlot(bool global, s32 slot);
  /// State data access, use with care as the media path is not updated.
  bool SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error);
  
@@ -2387,6 +2663,21 @@ index 1550403..9b21ea5 100644
 +/// from the same game and media. Call on the core thread.
 +bool SaveStateToMemory(std::vector<u8>* data, Error* error);
 +bool LoadStateFromMemory(std::span<const u8> data, Error* error);
++
++/// TAS support: memory cards. A project swaps the user's cards for temporary ones that only exist in memory, so that it
++/// always starts from the same data, never writes to the user's card files, and loading states cannot "replug" a card.
++/// GetMemoryCardData() returns false if the slot has no card.
++bool GetMemoryCardData(u32 slot, std::vector<u8>* data);
++
++/// Replaces the card in a slot with a temporary card holding the data (or no card if data is null). The user's card is
++/// remembered until RestoreMemoryCards().
++void SwapInTemporaryMemoryCard(u32 slot, const std::vector<u8>* data);
++
++/// Puts the user's cards back, exactly as they were. Safe to call when nothing was swapped.
++void RestoreMemoryCards();
++
++/// Hash of main RAM, used to detect when an input movie no longer plays back the same way.
++u64 HashMainMemory();
 +
  /// Returns true if global states should be include in the slot list.
  bool AreGlobalSaveStatesEnabled();
@@ -2549,10 +2840,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..2f25bd0
+index 0000000..40c90a0
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1135 @@
+@@ -0,0 +1,1198 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -2620,6 +2911,7 @@ index 0000000..2f25bd0
 +const QColor COLOR_INVALID(0xFF, 0xFF, 0xFF);
 +const QColor COLOR_INVALID_ALT(0xF2, 0xF2, 0xF2);
 +const QColor COLOR_MARKER(0xC9, 0xE4, 0xFF);
++const QColor COLOR_DESYNC(0xFF, 0xCC, 0xCC);
 +
 +} // namespace
 +
@@ -2772,6 +3064,10 @@ index 0000000..2f25bd0
 +        }
 +      }
 +
++      // From the desync on, the game no longer matches what was recorded.
++      if (m_status.desync_frame != 0xFFFFFFFFu && frame >= m_status.desync_frame)
++        return QBrush(COLOR_DESYNC);
++
 +      const bool valid = frame < m_status.valid_frames;
 +      const bool alt = (col.kind != ColumnKind::Frame) && (col.pad & 1);
 +      return QBrush(valid ? (alt ? COLOR_VALID_ALT : COLOR_VALID) : (alt ? COLOR_INVALID_ALT : COLOR_INVALID));
@@ -2800,7 +3096,7 @@ index 0000000..2f25bd0
 +  const InputMovie::StudioStatus st = InputMovie::GetStudioStatus();
 +  const bool layout_changed = (st.pad_count != m_status.pad_count || st.pad_slots != m_status.pad_slots ||
 +                               st.pad_types != m_status.pad_types || st.active != m_status.active);
-+  const bool changed = layout_changed || st.revision != m_status.revision || st.current_frame != m_status.current_frame ||
++  const bool changed = layout_changed || st.revision != m_status.revision || st.desync_frame != m_status.desync_frame || st.current_frame != m_status.current_frame ||
 +                       st.frame_count != m_status.frame_count;
 +  if (!changed)
 +  {
@@ -3038,6 +3334,20 @@ index 0000000..2f25bd0
 +  file->addSeparator();
 +  file->addAction(tr("&Close"), this, &QWidget::close);
 +
++  QMenu* settings_menu = menuBar()->addMenu(tr("&Settings"));
++  m_verify_on_open = settings_menu->addAction(tr("Verify project after opening"));
++  m_verify_on_open->setCheckable(true);
++  m_verify_on_open->setToolTip(tr("Plays the whole project at full speed after opening. This rebuilds the green zone "
++                                  "and checks that the game still plays back as recorded."));
++  {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    m_verify_on_open->setChecked(settings.value(QStringLiteral("verifyOnOpen"), true).toBool());
++  }
++  connect(m_verify_on_open, &QAction::toggled, this, [](bool checked) {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    settings.setValue(QStringLiteral("verifyOnOpen"), checked);
++  });
++
 +  QMenu* edit = menuBar()->addMenu(tr("&Edit"));
 +  edit->addAction(tr("Insert Frame(s) Above Selection"), QKeySequence(Qt::Key_Insert), this,
 +                  &TASStudioWindow::onInsertFrames);
@@ -3234,6 +3544,43 @@ index 0000000..2f25bd0
 +    }
 +    m_hint_label->setText(st.active ? QString() :
 +                                      tr("No project is open. Use File > New Project or Open Project."));
++  }
++
++  // Desync banner: stays until an edit before it makes it meaningless again.
++  const bool desynced = st.active && st.desync_frame != 0xFFFFFFFFu;
++  if (desynced != m_showing_desync || (desynced && st.desync_frame != m_last_desync))
++  {
++    m_showing_desync = desynced;
++    m_last_desync = st.desync_frame;
++    if (desynced)
++    {
++      statusBar()->clearMessage(); // a temporary message would hide the banner
++      m_hint_label->setStyleSheet(QStringLiteral("color: #b00020; font-weight: bold;"));
++      m_hint_label->setText(tr("Desync at frame %1: from here the game no longer plays back as it was recorded. "
++                               "Go back with '<' and edit, or record again from before it.")
++                              .arg(st.desync_frame));
++    }
++    else
++    {
++      m_hint_label->setStyleSheet(QString());
++      m_hint_label->clear();
++    }
++  }
++
++  // Result of "verify after opening".
++  if (m_verify_phase == 1 && st.active && st.seeking)
++    m_verify_phase = 2;
++  else if (m_verify_phase == 2 && !st.seeking)
++  {
++    m_verify_phase = 0;
++    if (!desynced)
++    {
++      statusBar()->showMessage(m_checkpoints_at_open > 0 ?
++                                 tr("Verified: %1 frames play back exactly as recorded.").arg(st.frame_count) :
++                                 tr("Played through. This project has no sync checkpoints (made by an older version), "
++                                    "so it could not be verified."),
++                               10000);
++    }
 +  }
 +
 +  if (st.active && st.current_frame != m_last_cursor)
@@ -3616,6 +3963,13 @@ index 0000000..2f25bd0
 +                  [this, path]() {
 +                    rememberProject(path);
 +                    statusBar()->showMessage(tr("Opened: %1").arg(QDir::toNativeSeparators(path)), 6000);
++
++                    if (m_verify_on_open->isChecked())
++                    {
++                      m_checkpoints_at_open = InputMovie::GetStudioStatus().checkpoint_count;
++                      m_verify_phase = 1;
++                      requestCoreCall([](Error* error) { return InputMovie::StudioSeek(0xFFFFFFFFu, error); });
++                    }
 +                  });
 +}
 +
@@ -3690,10 +4044,10 @@ index 0000000..2f25bd0
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..4b0dd9c
+index 0000000..ac31572
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,195 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -3864,6 +4218,11 @@ index 0000000..4b0dd9c
 +  TASPianoRollView* m_view = nullptr;
 +  QTimer* m_timer = nullptr;
 +  QMenu* m_recent_menu = nullptr;
++  QAction* m_verify_on_open = nullptr;
++  int m_verify_phase = 0; // 0 idle, 1 waiting for the run to start, 2 running
++  u32 m_checkpoints_at_open = 0;
++  bool m_showing_desync = false;
++  u32 m_last_desync = 0xFFFFFFFFu;
 +  QString m_last_path;
 +
 +  QPushButton* m_previous_marker = nullptr;
