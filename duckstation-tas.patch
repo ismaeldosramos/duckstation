@@ -329,20 +329,22 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..9c7f3ca
+index 0000000..a9f7918
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,1983 @@
+@@ -0,0 +1,2175 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
 +#include "controller.h"
 +#include "host.h"
 +#include "memory_card_image.h"
++#include "save_state_version.h"
 +#include "settings.h"
 +#include "system.h"
 +#include "types.h"
 +
++#include "util/compress_helpers.h"
 +#include "util/imgui_manager.h"
 +#include "util/translation.h"
 +
@@ -446,7 +448,9 @@ index 0000000..9c7f3ca
 +constexpr u32 DEFAULT_STATE_INTERVAL = 60;
 +constexpr u32 TRAILER_MAGIC = 0x58545344; // "DSTX": markers and branches
 +constexpr u32 EXTRA_MAGIC = 0x59545344;   // "DSTY": memory cards and desync checkpoints
++constexpr u32 STATES_MAGIC = 0x5A545344;  // "DSTZ": cached states, so that opening a project does not replay it
 +constexpr u32 HASH_INTERVAL = 16;         // frames between desync checkpoints
++constexpr u32 SAVED_STATE_INTERVAL = 1000; // frames between the states that are stored in the project file
 +
 +struct BranchData
 +{
@@ -463,17 +467,27 @@ index 0000000..9c7f3ca
 +  std::vector<u8> image;
 +};
 +
++/// A cached state as stored in the project file: Zstandard compressed.
++struct SavedState
++{
++  u32 raw_size = 0;
++  std::vector<u8> compressed;
++};
++
 +struct StudioData
 +{
++  std::map<u32, SavedState> saved_states; ///< Frame -> compressed state. Loaded from, and written to, the project file.
++  u32 saved_cursor = 0;                   ///< Frame the project was left at.
 +  std::array<CardStart, NUM_CONTROLLER_AND_CARD_PORTS> start_cards;
 +  bool cards_known = false;   ///< false for projects made before cards were stored
 +  bool cards_swapped = false; ///< the user's cards are currently replaced by temporary ones
 +  std::vector<u64> hashes;    ///< Hash of main RAM before frame k * HASH_INTERVAL.
 +  u32 desync_frame = NO_FRAME;
++  bool verifying = false;
++  u32 verify_completions = 0;
 +  bool recording_mode = false;
 +  bool seek_turbo = true;
-+  bool turbo_overridden = false;
-+  bool turbo_was_enabled = false;
++  bool speed_overridden = false; ///< System::SetUnlimitedSpeed(true) is active because of a seek
 +  u32 valid_frames = 0;
 +  u32 seek_target = NO_FRAME;
 +  u32 state_interval = DEFAULT_STATE_INTERVAL;
@@ -720,6 +734,66 @@ index 0000000..9c7f3ca
 +    {
 +      put_u32(static_cast<u32>(h));
 +      put_u32(static_cast<u32>(h >> 32));
++    }
++
++    // Cached states, about one per SAVED_STATE_INTERVAL frames, so that opening the project can continue from the
++    // last position without emulating everything again. Plus the one the project will be restored from.
++    std::vector<u32> keep;
++    u32 last_kept = 0;
++    for (const auto& [frame, state] : s_studio.greenzone)
++    {
++      if (keep.empty() || frame - last_kept >= SAVED_STATE_INTERVAL)
++      {
++        keep.push_back(frame);
++        last_kept = frame;
++      }
++    }
++    const u32 cursor = s_cursor.load(std::memory_order_relaxed);
++    auto restore_from = s_studio.greenzone.upper_bound(cursor);
++    if (restore_from != s_studio.greenzone.begin())
++    {
++      --restore_from;
++      if (std::find(keep.begin(), keep.end(), restore_from->first) == keep.end())
++        keep.push_back(restore_from->first);
++    }
++
++    // Compressing is the slow part, so states that are already compressed (loaded, or saved before) are reused.
++    std::vector<std::pair<u32, const SavedState*>> blobs;
++    for (const u32 frame : keep)
++    {
++      auto cached = s_studio.saved_states.find(frame);
++      if (cached == s_studio.saved_states.end())
++      {
++        const std::vector<u8>& raw = s_studio.greenzone.at(frame);
++        Error compress_error;
++        CompressHelpers::OptionalByteBuffer packed =
++          CompressHelpers::CompressToBuffer(CompressHelpers::CompressType::Zstandard, std::span<const u8>(raw), 3,
++                                            &compress_error);
++        if (!packed.has_value())
++        {
++          WARNING_LOG("Cannot compress the state at frame {}: {}", frame, compress_error.GetDescription());
++          continue;
++        }
++
++        SavedState saved;
++        saved.raw_size = static_cast<u32>(raw.size());
++        saved.compressed.assign(packed->begin(), packed->end());
++        cached = s_studio.saved_states.emplace(frame, std::move(saved)).first;
++      }
++      blobs.emplace_back(frame, &cached->second);
++    }
++
++    std::ranges::sort(blobs, {}, &std::pair<u32, const SavedState*>::first);
++    put_u32(STATES_MAGIC);
++    put_u32(SAVE_STATE_VERSION);
++    put_u32(cursor);
++    put_u32(static_cast<u32>(blobs.size()));
++    for (const auto& [frame, saved] : blobs)
++    {
++      put_u32(frame);
++      put_u32(saved->raw_size);
++      put_u32(static_cast<u32>(saved->compressed.size()));
++      trailer.insert(trailer.end(), saved->compressed.begin(), saved->compressed.end());
 +    }
 +  }
 +
@@ -1047,6 +1121,41 @@ index 0000000..9c7f3ca
 +        for (CardStart& c : studio->start_cards)
 +          c = CardStart();
 +        studio->cards_known = false;
++      }
++
++      // Cached states. They only mean something for the DuckStation version that wrote them.
++      u32 states_magic = 0, version = 0, cursor = 0, state_count = 0;
++      if (good && pos + 4 <= size && get_u32(&states_magic) && states_magic == STATES_MAGIC && get_u32(&version) &&
++          get_u32(&cursor) && get_u32(&state_count))
++      {
++        studio->saved_cursor = cursor; // the position does not depend on the states being usable
++
++        if (version == SAVE_STATE_VERSION)
++        {
++          for (u32 i = 0; ok && i < state_count; i++)
++          {
++            u32 frame = 0, raw_size = 0, packed_size = 0;
++            if (!get_u32(&frame) || !get_u32(&raw_size) || !get_u32(&packed_size) || packed_size > size - pos ||
++                raw_size > (256u << 20))
++            {
++              ok = false;
++              break;
++            }
++
++            SavedState saved;
++            saved.raw_size = raw_size;
++            saved.compressed.assign(bytes + pos, bytes + pos + packed_size);
++            pos += packed_size;
++            studio->saved_states.emplace(frame, std::move(saved));
++          }
++
++          if (!ok)
++            studio->saved_states.clear();
++        }
++        else
++        {
++          WARNING_LOG("Movie '{}' has states from another DuckStation version ({}), ignoring them.", path, version);
++        }
 +      }
 +    }
 +  }
@@ -1492,6 +1601,7 @@ index 0000000..9c7f3ca
 +void InvalidateAfterLocked(u32 frame)
 +{
 +  s_studio.greenzone.erase(s_studio.greenzone.upper_bound(frame), s_studio.greenzone.end());
++  s_studio.saved_states.erase(s_studio.saved_states.upper_bound(frame), s_studio.saved_states.end());
 +  s_studio.valid_frames = std::min(s_studio.valid_frames, frame);
 +
 +  // The checkpoint before frame k * HASH_INTERVAL does not depend on frames >= k * HASH_INTERVAL.
@@ -1572,11 +1682,18 @@ index 0000000..9c7f3ca
 +
 +void FinishSeek()
 +{
-+  s_studio.seek_target = NO_FRAME;
-+  if (s_studio.turbo_overridden)
++  if (s_studio.verifying)
 +  {
-+    System::SetTurboEnabled(s_studio.turbo_was_enabled);
-+    s_studio.turbo_overridden = false;
++    std::lock_guard lock(s_mutex);
++    s_studio.verifying = false;
++    s_studio.verify_completions++;
++  }
++
++  s_studio.seek_target = NO_FRAME;
++  if (s_studio.speed_overridden)
++  {
++    System::SetUnlimitedSpeed(false);
++    s_studio.speed_overridden = false;
 +  }
 +
 +  if (s_studio.recording_mode)
@@ -1588,10 +1705,10 @@ index 0000000..9c7f3ca
 +
 +void StudioOnStop()
 +{
-+  if (s_studio.turbo_overridden)
++  if (s_studio.speed_overridden)
 +  {
-+    System::SetTurboEnabled(s_studio.turbo_was_enabled);
-+    s_studio.turbo_overridden = false;
++    System::SetUnlimitedSpeed(false);
++    s_studio.speed_overridden = false;
 +  }
 +
 +  if (s_studio.cards_swapped)
@@ -1762,6 +1879,50 @@ index 0000000..9c7f3ca
 +  Touch();
 +}
 +
++/// Brings the cached states stored in the project back, so that opening it does not mean emulating it again.
++void LoadSavedStates()
++{
++  if (s_studio.saved_states.empty())
++    return;
++
++  if (s_state.settings_hash != ComputeSettingsHash())
++  {
++    // The states were made with other emulation settings; the movie has to be replayed.
++    s_studio.saved_states.clear();
++    Host::AddKeyedOSDMessage(OSDMessageType::Warning, "InputMovieStates",
++                             TRANSLATE_STR("InputMovie", "Emulation settings changed, the stored states were discarded "
++                                                         "and the project will be replayed."));
++    return;
++  }
++
++  u32 last_frame = 0;
++  u32 loaded = 0;
++  for (auto it = s_studio.saved_states.begin(); it != s_studio.saved_states.end();)
++  {
++    Error error;
++    CompressHelpers::OptionalByteBuffer raw =
++      CompressHelpers::DecompressBuffer(CompressHelpers::CompressType::Zstandard, std::span<const u8>(it->second.compressed),
++                                        it->second.raw_size, &error);
++    if (!raw.has_value() || raw->size() != it->second.raw_size)
++    {
++      WARNING_LOG("Cannot read the stored state at frame {}: {}", it->first, error.GetDescription());
++      it = s_studio.saved_states.erase(it);
++      continue;
++    }
++
++    std::lock_guard lock(s_mutex);
++    s_studio.greenzone[it->first] = std::vector<u8>(raw->begin(), raw->end());
++    last_frame = std::max(last_frame, it->first);
++    loaded++;
++    ++it;
++  }
++
++  std::lock_guard lock(s_mutex);
++  s_studio.valid_frames = std::min(last_frame, FrameCount());
++  Touch();
++  INFO_LOG("Loaded {} stored states, valid up to frame {}", loaded, s_studio.valid_frames);
++}
++
 +/// Common tail of StudioNew()/StudioOpen(): the movie is in s_state, the system is at its start.
 +void EnterStudio(bool recording_mode)
 +{
@@ -1784,6 +1945,7 @@ index 0000000..9c7f3ca
 +  else if (FrameCount() > 0)
 +    ApplyFrame(0);
 +
++  LoadSavedStates();
 +  CaptureStateAt(0);
 +
 +  // Checkpoint for the start itself. When opening, this catches a start that is already different.
@@ -1818,6 +1980,7 @@ index 0000000..9c7f3ca
 +  st.state_count = static_cast<u32>(s_studio.greenzone.size());
 +  st.desync_frame = s_studio.desync_frame;
 +  st.checkpoint_count = static_cast<u32>(s_studio.hashes.size());
++  st.verify_completions = s_studio.verify_completions;
 +  st.pad_count = s_state.pad_count;
 +  st.pad_slots = s_state.pad_slots;
 +  st.pad_types = s_state.pad_types;
@@ -1939,7 +2102,7 @@ index 0000000..9c7f3ca
 +  return true;
 +}
 +
-+bool StudioOpen(Error* error, const std::string& path)
++bool StudioOpen(Error* error, const std::string& path, bool restore_last_position)
 +{
 +  if (!CanStart(error))
 +    return false;
@@ -1968,10 +2131,42 @@ index 0000000..9c7f3ca
 +    return false;
 +  }
 +
-+  s_state.busy = true;
-+  ScopedGuard busy_guard([]() { s_state.busy = false; });
-+  EnterStudio(false);
++  {
++    s_state.busy = true;
++    ScopedGuard busy_guard([]() { s_state.busy = false; });
++    EnterStudio(false);
++  }
++
++  // Continue where the project was left. With the stored states this means loading one and running a few hundred
++  // frames at most.
++  const u32 cursor = s_studio.saved_cursor;
++  if (restore_last_position && cursor > 0)
++    StudioSeek(cursor, nullptr);
++
 +  return true;
++}
++
++bool StudioVerify(Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  {
++    // Cached states skip the emulation, so none of them may be used: only the starting point stays. The checkpoints are
++    // kept, they are what the replay is compared with.
++    std::lock_guard lock(s_mutex);
++    s_studio.greenzone.erase(s_studio.greenzone.upper_bound(0), s_studio.greenzone.end());
++    s_studio.saved_states.erase(s_studio.saved_states.upper_bound(0), s_studio.saved_states.end());
++    s_studio.valid_frames = 0;
++    s_studio.desync_frame = NO_FRAME;
++    s_studio.verifying = true;
++    Touch();
++  }
++
++  return StudioSeek(0xFFFFFFFFu, error);
 +}
 +
 +bool StudioSave(Error* error)
@@ -2236,12 +2431,9 @@ index 0000000..9c7f3ca
 +
 +  if (s_studio.seek_turbo)
 +  {
-+    if (!s_studio.turbo_overridden)
-+    {
-+      s_studio.turbo_was_enabled = System::IsTurboEnabled();
-+      s_studio.turbo_overridden = true;
-+    }
-+    System::SetTurboEnabled(true);
++    // Not "turbo": that runs at the speed configured for it (for example 400%), a seek should go as fast as it can.
++    System::SetUnlimitedSpeed(true);
++    s_studio.speed_overridden = true;
 +  }
 +
 +  Touch();
@@ -2318,10 +2510,10 @@ index 0000000..9c7f3ca
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..fadb186
+index 0000000..618681f
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,154 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -2421,6 +2613,7 @@ index 0000000..fadb186
 +  u32 state_count = 0;
 +  u32 desync_frame = 0xFFFFFFFF; ///< First checkpoint where playback stopped matching the recording, if any.
 +  u32 checkpoint_count = 0;      ///< Number of stored desync checkpoints (0: sync cannot be verified).
++  u32 verify_completions = 0;    ///< Counts finished StudioVerify() runs, also those that stopped on a desync.
 +  u32 pad_count = 0;
 +  std::array<u8, 8> pad_slots = {};
 +  std::array<u8, 8> pad_types = {};
@@ -2442,8 +2635,13 @@ index 0000000..fadb186
 +/// An empty path means the default location (<DataRoot>/movies/<serial>.dstm); any other path, for example on an
 +/// external drive, can be used. A project that starts from a state keeps that state in "<path>.sav" next to it.
 +bool StudioNew(bool from_reset, Error* error, const std::string& path = std::string());
-+bool StudioOpen(Error* error, const std::string& path = std::string());
++/// With restore_last_position the emulator is moved to the frame the project was left at.
++bool StudioOpen(Error* error, const std::string& path = std::string(), bool restore_last_position = true);
 +bool StudioSave(Error* error);
++
++/// Plays the whole project from the start, ignoring the cached states, and compares it with the stored checkpoints. A
++/// difference stops it and is reported in StudioStatus::desync_frame.
++bool StudioVerify(Error* error);
 +
 +/// Writes the project to a new location and continues working there.
 +bool StudioSaveAs(const std::string& path, Error* error);
@@ -2471,7 +2669,7 @@ index 0000000..fadb186
 +
 +} // namespace InputMovie
 diff --git a/src/core/system.cpp b/src/core/system.cpp
-index 9784f11..9069b94 100644
+index 9784f11..35838f3 100644
 --- a/src/core/system.cpp
 +++ b/src/core/system.cpp
 @@ -26,6 +26,7 @@
@@ -2482,7 +2680,15 @@ index 9784f11..9069b94 100644
  #include "interrupt_controller.h"
  #include "mdec.h"
  #include "memory_card.h"
-@@ -1654,6 +1655,8 @@ void System::ResetSystem()
+@@ -271,6 +272,7 @@ struct StateVars
+   bool runahead_replay_pending = false;
+   u8 memory_card_fast_forward_frames = 0;
+   bool loading_fast_forward = false;
++  bool tas_unlimited_speed = false;
+   u8 frames_since_flip = 0;
+   u8 frames_since_cd_data_read = 0;
+ 
+@@ -1654,6 +1656,8 @@ void System::ResetSystem()
    if (!IsValid())
      return;
  
@@ -2491,7 +2697,7 @@ index 9784f11..9069b94 100644
    SaveUndoLoadState();
    ClearMemorySaveStates(false, false);
  
-@@ -1745,6 +1748,9 @@ void System::PauseSystem(bool paused)
+@@ -1745,6 +1749,9 @@ void System::PauseSystem(bool paused)
      UpdateDisplayVSync();
      PerformanceCounters::Reset();
      ResetThrottler();
@@ -2501,7 +2707,7 @@ index 9784f11..9069b94 100644
    }
  }
  
-@@ -2128,6 +2134,9 @@ void System::DestroySystem()
+@@ -2128,6 +2135,9 @@ void System::DestroySystem()
    if (s_state.state == State::Shutdown)
      return;
  
@@ -2511,7 +2717,7 @@ index 9784f11..9069b94 100644
    if (s_state.media_capture)
      StopMediaCapture();
  
-@@ -2405,6 +2414,9 @@ void System::FrameDone()
+@@ -2405,6 +2415,9 @@ void System::FrameDone()
      InputManager::PollSources();
    }
  
@@ -2521,7 +2727,7 @@ index 9784f11..9069b94 100644
    // Frame step can still trigger exit
    CheckForAndExitExecution();
  
-@@ -3359,6 +3371,8 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
+@@ -3359,6 +3372,8 @@ bool System::LoadStateFromBuffer(const SaveStateBuffer& buffer, Error* error, bo
    if (update_display)
      GPU::UpdateDisplay(true);
  
@@ -2530,7 +2736,7 @@ index 9784f11..9069b94 100644
    return true;
  }
  
-@@ -3775,6 +3789,120 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
+@@ -3775,6 +3790,120 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
    return SaveStateDataToBuffer(buffer->state_data, &buffer->state_size, error);
  }
  
@@ -2651,8 +2857,34 @@ index 9784f11..9069b94 100644
  bool System::SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error)
  {
    if (IsShutdown()) [[unlikely]]
+@@ -4026,7 +4155,8 @@ void System::UpdateSpeedLimiterState()
+ 
+   const float prev_speed = s_state.target_speed;
+   s_state.target_speed =
+-    (IsFastForwardingBoot() || s_state.memory_card_fast_forward_frames > 0 || s_state.loading_fast_forward) ?
++    (IsFastForwardingBoot() || s_state.memory_card_fast_forward_frames > 0 || s_state.loading_fast_forward ||
++     s_state.tas_unlimited_speed) ?
+       0.0f :
+       (s_state.turbo_enabled ?
+          g_settings.turbo_speed :
+@@ -4244,6 +4374,15 @@ void System::SetTurboEnabled(bool enabled)
+   UpdateSpeedLimiterState();
+ }
+ 
++void System::SetUnlimitedSpeed(bool enabled)
++{
++  if (!IsValid())
++    return;
++
++  s_state.tas_unlimited_speed = enabled;
++  UpdateSpeedLimiterState();
++}
++
+ void System::FrameStep()
+ {
+   if (!IsValid())
 diff --git a/src/core/system.h b/src/core/system.h
-index 1550403..365c47f 100644
+index 1550403..fc8f5d7 100644
 --- a/src/core/system.h
 +++ b/src/core/system.h
 @@ -335,6 +335,26 @@ void SaveStateToSlot(bool global, s32 slot);
@@ -2682,6 +2914,17 @@ index 1550403..365c47f 100644
  /// Returns true if global states should be include in the slot list.
  bool AreGlobalSaveStatesEnabled();
  
+@@ -395,6 +415,10 @@ void SetFastForwardEnabled(bool enabled);
+ bool IsTurboEnabled();
+ void SetTurboEnabled(bool enabled);
+ 
++/// Runs without any speed limit, regardless of the turbo/fast forward speeds that are configured. TAS Studio uses this
++/// while it moves to another frame.
++void SetUnlimitedSpeed(bool enabled);
++
+ /// Toggles rewind state.
+ bool IsRewinding();
+ void SetRewindState(bool enabled);
 diff --git a/src/duckstation-qt/CMakeLists.txt b/src/duckstation-qt/CMakeLists.txt
 index 0bd6658..5b59a8c 100644
 --- a/src/duckstation-qt/CMakeLists.txt
@@ -2840,10 +3083,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..40c90a0
+index 0000000..24d9cca
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1198 @@
+@@ -0,0 +1,1215 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -3328,6 +3571,7 @@ index 0000000..40c90a0
 +                  &TASStudioWindow::onSaveProjectAs);
 +  file->addSeparator();
 +  file->addAction(tr("Save &Backup"), this, &TASStudioWindow::onSaveBackup);
++  file->addAction(tr("&Verify Project"), this, &TASStudioWindow::onVerifyProject);
 +  file->addSeparator();
 +  m_recent_menu = file->addMenu(tr("&Recent"));
 +  connect(m_recent_menu, &QMenu::aboutToShow, this, &TASStudioWindow::rebuildRecentMenu);
@@ -3337,11 +3581,12 @@ index 0000000..40c90a0
 +  QMenu* settings_menu = menuBar()->addMenu(tr("&Settings"));
 +  m_verify_on_open = settings_menu->addAction(tr("Verify project after opening"));
 +  m_verify_on_open->setCheckable(true);
-+  m_verify_on_open->setToolTip(tr("Plays the whole project at full speed after opening. This rebuilds the green zone "
-+                                  "and checks that the game still plays back as recorded."));
++  m_verify_on_open->setToolTip(tr("After opening, plays the whole project from the start (ignoring the stored states) "
++                                  "and checks that the game still plays back as recorded. Opening is instant "
++                                  "without this."));
 +  {
 +    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
-+    m_verify_on_open->setChecked(settings.value(QStringLiteral("verifyOnOpen"), true).toBool());
++    m_verify_on_open->setChecked(settings.value(QStringLiteral("verifyOnOpen"), false).toBool());
 +  }
 +  connect(m_verify_on_open, &QAction::toggled, this, [](bool checked) {
 +    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
@@ -3389,9 +3634,19 @@ index 0000000..40c90a0
 +  m_follow_cursor->setChecked(true);
 +  m_turbo_seek = new QCheckBox(tr("Turbo seek"), box);
 +  m_turbo_seek->setChecked(true);
-+  m_turbo_seek->setToolTip(tr("Run at full speed while moving to another frame."));
++  m_turbo_seek->setToolTip(tr("Run as fast as possible (no speed limit) while moving to another frame."));
 +  connect(m_turbo_seek, &QCheckBox::toggled, this,
 +          [](bool checked) { Host::RunOnCoreThread([checked]() { InputMovie::StudioSetSeekTurbo(checked); }); });
++  m_restore_position = new QCheckBox(tr("Auto-restore last position"), box);
++  m_restore_position->setToolTip(tr("When a project is opened, go back to the frame it was left at."));
++  {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    m_restore_position->setChecked(settings.value(QStringLiteral("restorePosition"), true).toBool());
++  }
++  connect(m_restore_position, &QCheckBox::toggled, this, [](bool checked) {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    settings.setValue(QStringLiteral("restorePosition"), checked);
++  });
 +  m_recording_mode = new QCheckBox(tr("Recording mode"), box);
 +  m_recording_mode->setToolTip(
 +    tr("While on, the live controller input overwrites the movie as frames advance. Turn it off to edit the "
@@ -3400,6 +3655,7 @@ index 0000000..40c90a0
 +
 +  layout->addWidget(m_follow_cursor);
 +  layout->addWidget(m_turbo_seek);
++  layout->addWidget(m_restore_position);
 +  layout->addWidget(m_recording_mode);
 +  return box;
 +}
@@ -3567,18 +3823,16 @@ index 0000000..40c90a0
 +    }
 +  }
 +
-+  // Result of "verify after opening".
-+  if (m_verify_phase == 1 && st.active && st.seeking)
-+    m_verify_phase = 2;
-+  else if (m_verify_phase == 2 && !st.seeking)
++  // Result of Verify Project (it can finish between two ticks of this timer, so it is counted by the core).
++  if (m_verify_requested && st.active && st.verify_completions != m_verify_base)
 +  {
-+    m_verify_phase = 0;
++    m_verify_requested = false;
 +    if (!desynced)
 +    {
 +      statusBar()->showMessage(m_checkpoints_at_open > 0 ?
 +                                 tr("Verified: %1 frames play back exactly as recorded.").arg(st.frame_count) :
-+                                 tr("Played through. This project has no sync checkpoints (made by an older version), "
-+                                    "so it could not be verified."),
++                                 tr("Played through. This project had no sync checkpoints (made by an older version), "
++                                    "so it could not be verified; it has them now."),
 +                               10000);
 +    }
 +  }
@@ -3959,17 +4213,14 @@ index 0000000..40c90a0
 +void TASStudioWindow::openProject(const QString& path)
 +{
 +  const std::string utf8 = toCorePath(path);
-+  requestCoreCall([utf8](Error* error) { return InputMovie::StudioOpen(error, utf8); },
-+                  [this, path]() {
++  const bool verify = m_verify_on_open->isChecked();
++  const bool restore = m_restore_position->isChecked() && !verify;
++  requestCoreCall([utf8, restore](Error* error) { return InputMovie::StudioOpen(error, utf8, restore); },
++                  [this, path, verify]() {
 +                    rememberProject(path);
 +                    statusBar()->showMessage(tr("Opened: %1").arg(QDir::toNativeSeparators(path)), 6000);
-+
-+                    if (m_verify_on_open->isChecked())
-+                    {
-+                      m_checkpoints_at_open = InputMovie::GetStudioStatus().checkpoint_count;
-+                      m_verify_phase = 1;
-+                      requestCoreCall([](Error* error) { return InputMovie::StudioSeek(0xFFFFFFFFu, error); });
-+                    }
++                    if (verify)
++                      onVerifyProject();
 +                  });
 +}
 +
@@ -4033,6 +4284,15 @@ index 0000000..40c90a0
 +  saveProjectAs(path);
 +}
 +
++void TASStudioWindow::onVerifyProject()
++{
++  const InputMovie::StudioStatus st = InputMovie::GetStudioStatus();
++  m_checkpoints_at_open = st.checkpoint_count;
++  m_verify_base = st.verify_completions;
++  m_verify_requested = true;
++  requestCoreCall([](Error* error) { return InputMovie::StudioVerify(error); });
++}
++
 +void TASStudioWindow::onSaveBackup()
 +{
 +  auto backup = std::make_shared<std::string>();
@@ -4044,10 +4304,10 @@ index 0000000..40c90a0
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..ac31572
+index 0000000..491c150
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,198 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -4185,6 +4445,7 @@ index 0000000..ac31572
 +  void onSaveProject();
 +  void onSaveProjectAs();
 +  void onSaveBackup();
++  void onVerifyProject();
 +  void onInsertFrames();
 +  void onDeleteFrames();
 +
@@ -4219,7 +4480,8 @@ index 0000000..ac31572
 +  QTimer* m_timer = nullptr;
 +  QMenu* m_recent_menu = nullptr;
 +  QAction* m_verify_on_open = nullptr;
-+  int m_verify_phase = 0; // 0 idle, 1 waiting for the run to start, 2 running
++  bool m_verify_requested = false;
++  u32 m_verify_base = 0;
 +  u32 m_checkpoints_at_open = 0;
 +  bool m_showing_desync = false;
 +  u32 m_last_desync = 0xFFFFFFFFu;
@@ -4232,6 +4494,7 @@ index 0000000..ac31572
 +  QPushButton* m_next_marker = nullptr;
 +  QCheckBox* m_follow_cursor = nullptr;
 +  QCheckBox* m_turbo_seek = nullptr;
++  QCheckBox* m_restore_position = nullptr;
 +  QCheckBox* m_recording_mode = nullptr;
 +  QTreeWidget* m_branches = nullptr;
 +  QTreeWidget* m_markers = nullptr;
