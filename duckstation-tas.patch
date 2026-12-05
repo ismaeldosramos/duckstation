@@ -329,10 +329,10 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..a9f7918
+index 0000000..062bcb7
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2175 @@
+@@ -0,0 +1,2464 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -496,7 +496,21 @@ index 0000000..a9f7918
 +  std::vector<BranchData> branches;
 +};
 +
++/// State of StudioDeterminismTest().
++struct DeterminismTest
++{
++  int phase = 0; ///< 0 idle, 1 first run, 2 second run
++  u32 start = 0;
++  u32 target = 0;
++  std::string round_trip; ///< differences found by saving and loading the same state, empty if none
++  std::vector<u8> start_state, end_state_1, end_state_2;
++  std::vector<u64> hashes[2];
++  std::string report;
++  u32 completions = 0;
++};
++
 +StudioData s_studio;
++DeterminismTest s_test;
 +std::mutex s_mutex;
 +std::atomic<bool> s_studio_active{false};
 +std::atomic<u32> s_revision{0};
@@ -1680,8 +1694,13 @@ index 0000000..a9f7918
 +  }
 +}
 +
++bool DeterminismTestAdvance();
++
 +void FinishSeek()
 +{
++  if (s_test.phase != 0 && DeterminismTestAdvance())
++    return; // the first run of the test is over, the second one starts
++
 +  if (s_studio.verifying)
 +  {
 +    std::lock_guard lock(s_mutex);
@@ -1705,6 +1724,8 @@ index 0000000..a9f7918
 +
 +void StudioOnStop()
 +{
++  s_test.phase = 0;
++
 +  if (s_studio.speed_overridden)
 +  {
 +    System::SetUnlimitedSpeed(false);
@@ -1810,9 +1831,14 @@ index 0000000..a9f7918
 +    Touch();
 +  }
 +
-+  const bool out_of_sync = CheckpointHash(frame, PlaybackSemantics());
++  const bool testing = (s_test.phase != 0);
++  if (testing)
++    s_test.hashes[s_test.phase - 1].push_back(System::HashMainMemory());
 +
-+  if (s_studio.state_interval > 0 && (frame % s_studio.state_interval) == 0)
++  // The test must not be disturbed by (or disturb) the checkpoints and cached states.
++  const bool out_of_sync = !testing && CheckpointHash(frame, PlaybackSemantics());
++
++  if (!testing && s_studio.state_interval > 0 && (frame % s_studio.state_interval) == 0)
 +    CaptureStateAt(frame);
 +
 +  if (out_of_sync)
@@ -1961,6 +1987,268 @@ index 0000000..a9f7918
 +
 +} // namespace
 +
++namespace {
++
++struct StateSection
++{
++  std::string name;
++  size_t begin;
++  size_t end;
++};
++
++/// Splits a full state at its section markers (a 32 bit length followed by the name, see StateWrapper::DoMarker()).
++std::vector<StateSection> SplitStateSections(std::span<const u8> data)
++{
++  static constexpr const char* names[] = {"System", "CPU",  "Bus",    "DMA",        "InterruptController",
++                                          "GPU",    "GPU-VRAM", "CDROM", "Pad",       "Timers",
++                                          "SPU",    "MDEC", "SIO",    "PIO",        "Events",
++                                          "Overclock", "MemoryCard", "Controller", "GPUTextureCache"};
++
++  std::vector<std::pair<size_t, const char*>> found;
++  for (const char* name : names)
++  {
++    std::vector<u8> pattern(4 + std::strlen(name));
++    const u32 length = static_cast<u32>(std::strlen(name));
++    std::memcpy(pattern.data(), &length, 4);
++    std::memcpy(pattern.data() + 4, name, length);
++
++    for (auto it = std::search(data.begin(), data.end(), pattern.begin(), pattern.end()); it != data.end();
++         it = std::search(it + 1, data.end(), pattern.begin(), pattern.end()))
++    {
++      found.emplace_back(static_cast<size_t>(it - data.begin()), name);
++    }
++  }
++  std::ranges::sort(found, {}, &std::pair<size_t, const char*>::first);
++
++  std::vector<StateSection> sections;
++  size_t previous = 0;
++  const char* previous_name = "(start)";
++  size_t previous_marker_end = 0;
++  for (const auto& [position, name] : found)
++  {
++    if (position < previous_marker_end)
++      continue; // inside the previous marker, not a new one
++
++    sections.push_back({previous_name, previous, position});
++    previous = position;
++    previous_name = name;
++    previous_marker_end = position + 4 + std::strlen(name);
++  }
++  sections.push_back({previous_name, previous, data.size()});
++  return sections;
++}
++
++} // namespace
++
++std::string DescribeStateDifferences(std::span<const u8> a, std::span<const u8> b)
++{
++  if (a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0)
++    return std::string();
++
++  const std::vector<StateSection> sa = SplitStateSections(a);
++  const std::vector<StateSection> sb = SplitStateSections(b);
++
++  bool same_layout = (sa.size() == sb.size());
++  for (size_t i = 0; same_layout && i < sa.size(); i++)
++  {
++    same_layout = sa[i].name == sb[i].name && (sa[i].end - sa[i].begin) == (sb[i].end - sb[i].begin);
++  }
++
++  if (!same_layout)
++  {
++    size_t first = 0;
++    while (first < a.size() && first < b.size() && a[first] == b[first])
++      first++;
++    return fmt::format("the states have a different layout ({} and {} bytes); first byte that differs: {}", a.size(),
++                       b.size(), first);
++  }
++
++  std::string out;
++  for (size_t i = 0; i < sa.size(); i++)
++  {
++    size_t differing = 0, first = 0;
++    const size_t size = sa[i].end - sa[i].begin;
++    for (size_t j = 0; j < size; j++)
++    {
++      if (a[sa[i].begin + j] != b[sb[i].begin + j])
++      {
++        if (differing == 0)
++          first = j;
++        differing++;
++      }
++    }
++
++    if (differing > 0)
++    {
++      if (!out.empty())
++        out += "; ";
++      out += fmt::format("{} ({} of {} bytes, the first at +0x{:X})", sa[i].name, differing, size, first);
++    }
++  }
++  return out;
++}
++
++namespace {
++
++std::string BuildDeterminismReport()
++{
++  const DeterminismTest& t = s_test;
++  std::string out = fmt::format("Determinism test: {} frames, starting at frame {}.\n\n", t.target - t.start, t.start);
++
++  out += t.round_trip.empty() ? "Saving and loading the same state: nothing is lost.\n" :
++                                fmt::format("Saving and loading the same state LOSES information, it differs in: {}\n",
++                                            t.round_trip);
++
++  const size_t n = std::min(t.hashes[0].size(), t.hashes[1].size());
++  size_t first = n;
++  for (size_t i = 0; i < n; i++)
++  {
++    if (t.hashes[0][i] != t.hashes[1][i])
++    {
++      first = i;
++      break;
++    }
++  }
++  const std::string end_diff = DescribeStateDifferences(t.end_state_1, t.end_state_2);
++
++  if (first == n && end_diff.empty() && t.hashes[0].size() == t.hashes[1].size())
++  {
++    out += "Running the same frames twice from that state: identical (RAM after every frame and the final state).\n";
++  }
++  else
++  {
++    out += "Running the same frames twice from that state: DIFFERENT.\n";
++    if (first < n)
++      out += fmt::format("  RAM first differs after frame {}.\n", t.start + 1 + static_cast<u32>(first));
++    if (!end_diff.empty())
++      out += fmt::format("  The final state differs in: {}\n", end_diff);
++  }
++
++  return out;
++}
++
++/// Called when a run of the test has reached its end. Returns true if the test goes on.
++bool DeterminismTestAdvance()
++{
++  DeterminismTest& t = s_test;
++  if (t.phase == 1)
++  {
++    Error error;
++    if (!System::SaveStateToMemory(&t.end_state_1, &error))
++    {
++      t.report = fmt::format("Determinism test failed: cannot save the state: {}", error.GetDescription());
++      t.phase = 0;
++      t.completions++;
++      return false;
++    }
++
++    // The second run starts from the very same state, in the same way a seek loads one.
++    const bool old_load_devices = g_settings.load_devices_from_save_states;
++    g_settings.load_devices_from_save_states = true;
++    const bool loaded = System::LoadStateFromMemory(t.start_state, &error);
++    g_settings.load_devices_from_save_states = old_load_devices;
++    if (!loaded)
++    {
++      t.report = fmt::format("Determinism test failed: cannot load the state: {}", error.GetDescription());
++      t.phase = 0;
++      t.completions++;
++      return false;
++    }
++
++    t.phase = 2;
++    return true;
++  }
++
++  Error error;
++  System::SaveStateToMemory(&t.end_state_2, &error);
++  {
++    std::lock_guard lock(s_mutex);
++    t.report = BuildDeterminismReport();
++    t.phase = 0;
++    t.completions++;
++    t.start_state.clear();
++    t.end_state_1.clear();
++    t.end_state_2.clear();
++    Touch();
++  }
++  return false;
++}
++
++} // namespace
++
++bool StudioDeterminismTest(u32 frames, Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  if (s_test.phase != 0)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "The determinism test is already running."));
++    return false;
++  }
++
++  const u32 cursor = CurrentFrameNumberOrInvalid();
++  const u32 count = FrameCount();
++  if (cursor == NO_FRAME || cursor >= count)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "There are no recorded frames after the current frame. "
++                                                           "Go to an earlier frame first."));
++    return false;
++  }
++  frames = std::clamp(frames, 1u, count - cursor);
++
++  DeterminismTest& t = s_test;
++  const u32 completions = t.completions; // the window notices a finished run by this counter changing
++  t = DeterminismTest();
++  t.completions = completions;
++  t.start = cursor;
++  t.target = cursor + frames;
++
++  // Playback semantics for everything the test does: it must never record over the movie.
++  s_studio.seek_target = t.target;
++
++  // 1. Save and load the same state. A state that does not come back as it was saved can never replay exactly.
++  std::vector<u8> before, after;
++  Error state_error;
++  if (!System::SaveStateToMemory(&before, &state_error))
++  {
++    s_studio.seek_target = NO_FRAME;
++    Error::SetString(error, fmt::format("Cannot save the state: {}", state_error.GetDescription()));
++    return false;
++  }
++
++  const bool old_load_devices = g_settings.load_devices_from_save_states;
++  g_settings.load_devices_from_save_states = true;
++  const bool loaded = System::LoadStateFromMemory(before, &state_error);
++  g_settings.load_devices_from_save_states = old_load_devices;
++  if (!loaded || !System::SaveStateToMemory(&after, &state_error))
++  {
++    s_studio.seek_target = NO_FRAME;
++    Error::SetString(error, fmt::format("Cannot load the state: {}", state_error.GetDescription()));
++    return false;
++  }
++
++  t.round_trip = DescribeStateDifferences(before, after);
++  t.start_state = std::move(after);
++
++  // 2. Run the frames, load the state again, run them again. The seek machinery does the running.
++  t.phase = 1;
++  System::SetUnlimitedSpeed(true);
++  s_studio.speed_overridden = true;
++  Touch();
++  System::PauseSystem(false);
++  return true;
++}
++
++std::string GetStudioDeterminismReport()
++{
++  std::lock_guard lock(s_mutex);
++  return s_test.report;
++}
++
 +StudioStatus GetStudioStatus()
 +{
 +  StudioStatus st;
@@ -1981,6 +2269,7 @@ index 0000000..a9f7918
 +  st.desync_frame = s_studio.desync_frame;
 +  st.checkpoint_count = static_cast<u32>(s_studio.hashes.size());
 +  st.verify_completions = s_studio.verify_completions;
++  st.determinism_completions = s_test.completions;
 +  st.pad_count = s_state.pad_count;
 +  st.pad_slots = s_state.pad_slots;
 +  st.pad_types = s_state.pad_types;
@@ -2510,10 +2799,10 @@ index 0000000..a9f7918
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..618681f
+index 0000000..93a1757
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,166 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -2521,6 +2810,7 @@ index 0000000..618681f
 +#include "types.h"
 +
 +#include <array>
++#include <span>
 +#include <string>
 +#include <vector>
 +
@@ -2614,6 +2904,7 @@ index 0000000..618681f
 +  u32 desync_frame = 0xFFFFFFFF; ///< First checkpoint where playback stopped matching the recording, if any.
 +  u32 checkpoint_count = 0;      ///< Number of stored desync checkpoints (0: sync cannot be verified).
 +  u32 verify_completions = 0;    ///< Counts finished StudioVerify() runs, also those that stopped on a desync.
++  u32 determinism_completions = 0; ///< Counts finished StudioDeterminismTest() runs.
 +  u32 pad_count = 0;
 +  std::array<u8, 8> pad_slots = {};
 +  std::array<u8, 8> pad_types = {};
@@ -2638,6 +2929,16 @@ index 0000000..618681f
 +/// With restore_last_position the emulator is moved to the frame the project was left at.
 +bool StudioOpen(Error* error, const std::string& path = std::string(), bool restore_last_position = true);
 +bool StudioSave(Error* error);
++
++/// Diagnostic. From the current frame: saves a state and loads it again (a state that loses information shows up
++/// here), then runs `frames` frames twice from that same state and compares both runs section by section (CPU, GPU,
++/// CD, SPU, timing events...). The result is available from GetStudioDeterminismReport() when
++/// StudioStatus::determinism_completions changes. The emulator must not be touched while it runs.
++bool StudioDeterminismTest(u32 frames, Error* error);
++std::string GetStudioDeterminismReport();
++
++/// Describes in which sections (CPU, GPU, ...) two full states differ. Empty if they are identical.
++std::string DescribeStateDifferences(std::span<const u8> a, std::span<const u8> b);
 +
 +/// Plays the whole project from the start, ignoring the cached states, and compares it with the stored checkpoints. A
 +/// difference stops it and is reported in StudioStatus::desync_frame.
@@ -3231,10 +3532,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..24d9cca
+index 0000000..222430e
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1215 @@
+@@ -0,0 +1,1284 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -3251,6 +3552,8 @@ index 0000000..24d9cca
 +#include <QtCore/QSettings>
 +#include <QtCore/QStandardPaths>
 +#include <QtGui/QBrush>
++#include <QtGui/QClipboard>
++#include <QtGui/QGuiApplication>
 +#include <QtGui/QColor>
 +#include <QtGui/QFont>
 +#include <QtGui/QMouseEvent>
@@ -3295,6 +3598,7 @@ index 0000000..24d9cca
 +constexpr int BUTTON_COLUMN_WIDTH = 30;
 +constexpr int AXIS_COLUMN_WIDTH = 34;
 +constexpr int FRAME_COLUMN_WIDTH = 70;
++constexpr int GUTTER_COLUMN_WIDTH = 24;
 +
 +const QColor COLOR_CURSOR(0xB3, 0xE0, 0xF7);
 +const QColor COLOR_VALID(0xD9, 0xF7, 0xD9);
@@ -3323,6 +3627,7 @@ index 0000000..24d9cca
 +void TASPianoRollModel::rebuildColumns()
 +{
 +  m_columns.clear();
++  m_columns.push_back({ColumnKind::Gutter, 0, 0});
 +  m_columns.push_back({ColumnKind::Frame, 0, 0});
 +  for (u32 pad = 0; pad < m_status.pad_count; pad++)
 +  {
@@ -3363,6 +3668,8 @@ index 0000000..24d9cca
 +  {
 +    switch (col.kind)
 +    {
++      case ColumnKind::Gutter:
++        return QString();
 +      case ColumnKind::Frame:
 +        return tr("Frame#");
 +      case ColumnKind::Button:
@@ -3383,8 +3690,10 @@ index 0000000..24d9cca
 +    const QString pad = tr("Pad %1").arg(col.pad + 1);
 +    switch (col.kind)
 +    {
++      case ColumnKind::Gutter:
++        return tr("Click a row here to go to that frame.");
 +      case ColumnKind::Frame:
-+        return tr("Double-click a frame number to go to that frame.");
++        return tr("Select frames here. Double-click a frame number to go to it as well.");
 +      case ColumnKind::Button:
 +        for (const ButtonInfo& b : BUTTONS)
 +        {
@@ -3417,6 +3726,9 @@ index 0000000..24d9cca
 +  {
 +    case Qt::DisplayRole:
 +    {
++      if (col.kind == ColumnKind::Gutter)
++        return (frame == m_status.current_frame) ? QVariant(QString(QChar(0x25B6))) : QVariant();
++
 +      if (col.kind == ColumnKind::Frame)
 +        return QString::number(frame);
 +
@@ -3460,7 +3772,7 @@ index 0000000..24d9cca
 +        return QBrush(COLOR_DESYNC);
 +
 +      const bool valid = frame < m_status.valid_frames;
-+      const bool alt = (col.kind != ColumnKind::Frame) && (col.pad & 1);
++      const bool alt = (col.kind != ColumnKind::Frame && col.kind != ColumnKind::Gutter) && (col.pad & 1);
 +      return QBrush(valid ? (alt ? COLOR_VALID_ALT : COLOR_VALID) : (alt ? COLOR_INVALID_ALT : COLOR_INVALID));
 +    }
 +
@@ -3554,6 +3866,7 @@ index 0000000..24d9cca
 +  horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
 +  horizontalHeader()->setDefaultAlignment(Qt::AlignCenter);
 +  horizontalHeader()->setHighlightSections(false);
++  setMouseTracking(true);
 +}
 +
 +bool TASPianoRollView::paintAt(const QModelIndex& index)
@@ -3577,6 +3890,12 @@ index 0000000..24d9cca
 +  {
 +    const auto* model = qobject_cast<const TASPianoRollModel*>(this->model());
 +    const TASPianoRollModel::Column col = model->column(index.column());
++    if (col.kind == TASPianoRollModel::ColumnKind::Gutter)
++    {
++      Q_EMIT seekRequested(index.row()); // one click, no selection change
++      event->accept();
++      return;
++    }
 +    if (col.kind == TASPianoRollModel::ColumnKind::Button)
 +    {
 +      // Toggle: the first cell decides whether the drag presses or releases.
@@ -3598,6 +3917,15 @@ index 0000000..24d9cca
 +
 +void TASPianoRollView::mouseMoveEvent(QMouseEvent* event)
 +{
++  if (!m_painting)
++  {
++    const QModelIndex under = indexAt(event->position().toPoint());
++    const auto* model = qobject_cast<const TASPianoRollModel*>(this->model());
++    const bool on_gutter = under.isValid() && model &&
++                           model->column(under.column()).kind == TASPianoRollModel::ColumnKind::Gutter;
++    viewport()->setCursor(on_gutter ? Qt::PointingHandCursor : Qt::ArrowCursor);
++  }
++
 +  if (m_painting)
 +  {
 +    // Fill every row passed over, so that a fast drag leaves no gaps.
@@ -3635,6 +3963,11 @@ index 0000000..24d9cca
 +  {
 +    const auto* model = qobject_cast<const TASPianoRollModel*>(this->model());
 +    const TASPianoRollModel::Column col = model->column(index.column());
++    if (col.kind == TASPianoRollModel::ColumnKind::Gutter)
++    {
++      event->accept(); // the press already went to the frame
++      return;
++    }
 +    if (col.kind == TASPianoRollModel::ColumnKind::Frame)
 +    {
 +      Q_EMIT seekRequested(index.row());
@@ -3720,6 +4053,7 @@ index 0000000..24d9cca
 +  file->addSeparator();
 +  file->addAction(tr("Save &Backup"), this, &TASStudioWindow::onSaveBackup);
 +  file->addAction(tr("&Verify Project"), this, &TASStudioWindow::onVerifyProject);
++  file->addAction(tr("&Determinism Test..."), this, &TASStudioWindow::onDeterminismTest);
 +  file->addSeparator();
 +  m_recent_menu = file->addMenu(tr("&Recent"));
 +  connect(m_recent_menu, &QMenu::aboutToShow, this, &TASStudioWindow::rebuildRecentMenu);
@@ -3941,7 +4275,8 @@ index 0000000..24d9cca
 +      for (int c = 0; c < m_model->columnCount(); c++)
 +      {
 +        const auto kind = m_model->column(c).kind;
-+        m_view->setColumnWidth(c, kind == TASPianoRollModel::ColumnKind::Frame  ? FRAME_COLUMN_WIDTH :
++        m_view->setColumnWidth(c, kind == TASPianoRollModel::ColumnKind::Gutter ? GUTTER_COLUMN_WIDTH :
++                                  kind == TASPianoRollModel::ColumnKind::Frame  ? FRAME_COLUMN_WIDTH :
 +                                  kind == TASPianoRollModel::ColumnKind::Button ? BUTTON_COLUMN_WIDTH :
 +                                                                                  AXIS_COLUMN_WIDTH);
 +      }
@@ -3969,6 +4304,21 @@ index 0000000..24d9cca
 +      m_hint_label->setStyleSheet(QString());
 +      m_hint_label->clear();
 +    }
++  }
++
++  // Result of the determinism test: shown, and copied so that it can be pasted anywhere.
++  if (m_test_requested && st.active && st.determinism_completions != m_test_base)
++  {
++    m_test_requested = false;
++    const QString report = QString::fromStdString(InputMovie::GetStudioDeterminismReport());
++    QGuiApplication::clipboard()->setText(report);
++
++    QMessageBox* box = new QMessageBox(QMessageBox::Information, tr("Determinism Test"),
++                                       report + tr("\n(The report has been copied to the clipboard.)"),
++                                       QMessageBox::Ok, this);
++    box->setAttribute(Qt::WA_DeleteOnClose);
++    box->setObjectName(QStringLiteral("determinismReport"));
++    box->open(); // does not block the window
 +  }
 +
 +  // Result of Verify Project (it can finish between two ticks of this timer, so it is counted by the core).
@@ -4441,6 +4791,26 @@ index 0000000..24d9cca
 +  requestCoreCall([](Error* error) { return InputMovie::StudioVerify(error); });
 +}
 +
++void TASStudioWindow::onDeterminismTest()
++{
++  bool ok = false;
++  const int frames = QInputDialog::getInt(
++    this, tr("Determinism Test"),
++    tr("Runs this many frames twice from the current frame and compares both runs.\n"
++       "Do not touch the emulator while it runs.\n\nFrames:"),
++    600, 10, 20000, 10, &ok);
++  if (ok)
++    runDeterminismTest(static_cast<u32>(frames));
++}
++
++void TASStudioWindow::runDeterminismTest(u32 frames)
++{
++  m_test_base = InputMovie::GetStudioStatus().determinism_completions;
++  m_test_requested = true;
++  requestCoreCall([frames](Error* error) { return InputMovie::StudioDeterminismTest(frames, error); },
++                  [this]() { statusBar()->showMessage(tr("Determinism test running..."), 4000); });
++}
++
 +void TASStudioWindow::onSaveBackup()
 +{
 +  auto backup = std::make_shared<std::string>();
@@ -4452,10 +4822,10 @@ index 0000000..24d9cca
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..491c150
+index 0000000..ed4ba10
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,205 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -4484,6 +4854,7 @@ index 0000000..491c150
 +public:
 +  enum class ColumnKind : u8
 +  {
++    Gutter, ///< Narrow column left of the frame number: one click goes to that frame.
 +    Frame,
 +    Button,
 +    Axis,
@@ -4570,6 +4941,9 @@ index 0000000..491c150
 +  /// Saves the project under a new name and continues there.
 +  void saveProjectAs(const QString& path);
 +
++  /// Runs `frames` frames twice from the current frame and reports whether the emulator reproduces itself.
++  void runDeterminismTest(u32 frames);
++
 +Q_SIGNALS:
 +  void closed();
 +
@@ -4594,6 +4968,7 @@ index 0000000..491c150
 +  void onSaveProjectAs();
 +  void onSaveBackup();
 +  void onVerifyProject();
++  void onDeterminismTest();
 +  void onInsertFrames();
 +  void onDeleteFrames();
 +
@@ -4630,6 +5005,8 @@ index 0000000..491c150
 +  QAction* m_verify_on_open = nullptr;
 +  bool m_verify_requested = false;
 +  u32 m_verify_base = 0;
++  bool m_test_requested = false;
++  u32 m_test_base = 0;
 +  u32 m_checkpoints_at_open = 0;
 +  bool m_showing_desync = false;
 +  u32 m_last_desync = 0xFFFFFFFFu;
