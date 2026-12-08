@@ -329,10 +329,10 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..062bcb7
+index 0000000..100c871
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2464 @@
+@@ -0,0 +1,2608 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -448,6 +448,7 @@ index 0000000..062bcb7
 +constexpr u32 DEFAULT_STATE_INTERVAL = 60;
 +constexpr u32 TRAILER_MAGIC = 0x58545344; // "DSTX": markers and branches
 +constexpr u32 EXTRA_MAGIC = 0x59545344;   // "DSTY": memory cards and desync checkpoints
++constexpr u32 SETTINGS_MAGIC = 0x45545344; // "DSTE": emulation settings the project was made with
 +constexpr u32 STATES_MAGIC = 0x5A545344;  // "DSTZ": cached states, so that opening a project does not replay it
 +constexpr u32 HASH_INTERVAL = 16;         // frames between desync checkpoints
 +constexpr u32 SAVED_STATE_INTERVAL = 1000; // frames between the states that are stored in the project file
@@ -474,8 +475,12 @@ index 0000000..062bcb7
 +  std::vector<u8> compressed;
 +};
 +
++using SettingsList = std::vector<std::pair<std::string, std::string>>;
++
 +struct StudioData
 +{
++  SettingsList recorded_settings;   ///< Emulation settings the project was made with (empty for older projects)
++  std::string settings_difference;  ///< How the current settings differ from those, one per line
 +  std::map<u32, SavedState> saved_states; ///< Frame -> compressed state. Loaded from, and written to, the project file.
 +  u32 saved_cursor = 0;                   ///< Frame the project was left at.
 +  std::array<CardStart, NUM_CONTROLLER_AND_CARD_PORTS> start_cards;
@@ -570,6 +575,58 @@ index 0000000..062bcb7
 +    }
 +  }
 +  return hash;
++}
++
++/// The settings that change what the game does. Stable identifiers, not translated texts.
++SettingsList CollectEmulationSettings()
++{
++  SettingsList list;
++  const auto add = [&list](const char* name, std::string value) { list.emplace_back(name, std::move(value)); };
++  const auto on_off = [](bool value) { return std::string(value ? "on" : "off"); };
++
++  add("BIOS", System::GetBIOSHashString());
++  add("Game image", System::GetGameHashId(System::GetGameHash()));
++  add("Console region", Settings::GetConsoleRegionName(g_settings.region));
++  add("Installed RAM", Settings::GetCPURAMSizeName(g_settings.cpu_ram_size));
++  add("Installed VRAM", Settings::GetGPUVRAMSizeName(g_settings.gpu_vram_size));
++  add("CPU execution mode", Settings::GetCPUExecutionModeName(g_settings.cpu_execution_mode));
++  add("Clock speed control", g_settings.cpu_overclock_enable ?
++                               fmt::format("{}/{}", g_settings.cpu_overclock_numerator,
++                                           g_settings.cpu_overclock_denominator) :
++                               std::string("off"));
++  add("Recompiler ICache", on_off(g_settings.cpu_recompiler_icache));
++  add("Recompiler memory exceptions", on_off(g_settings.cpu_recompiler_memory_exceptions));
++  add("CD-ROM read speedup", std::to_string(g_settings.cdrom_read_speedup));
++  add("CD-ROM seek speedup", std::to_string(g_settings.cdrom_seek_speedup));
++  add("Apply image patches", on_off(g_settings.cdrom_load_image_patches));
++  add("CD-ROM region check", on_off(g_settings.cdrom_region_check));
++  add("Fast boot", on_off(g_settings.bios_patch_fast_boot));
++  add("Multitap", std::to_string(static_cast<int>(g_settings.multitap_mode)));
++  add("Forced video timing", Settings::GetForceVideoTimingName(g_settings.gpu_force_video_timing));
++  add("PGXP CPU mode", on_off(g_settings.UsingPGXPCPUMode()));
++  return list;
++}
++
++/// One line per setting that differs. Empty if the lists agree.
++std::string DiffSettings(const SettingsList& recorded, const SettingsList& current)
++{
++  std::string out;
++  const auto find = [](const SettingsList& list, const std::string& name) -> const std::string* {
++    for (const auto& [n, v] : list)
++    {
++      if (n == name)
++        return &v;
++    }
++    return nullptr;
++  };
++
++  for (const auto& [name, value] : recorded)
++  {
++    const std::string* now = find(current, name);
++    if (!now || *now != value)
++      out += fmt::format("{}: was {}, now {}\n", name, value.empty() ? "-" : value, now ? (now->empty() ? "-" : *now) : "-");
++  }
++  return out;
 +}
 +
 +/// Reads the current input of all recorded pads into out[pad_count].
@@ -748,6 +805,14 @@ index 0000000..062bcb7
 +    {
 +      put_u32(static_cast<u32>(h));
 +      put_u32(static_cast<u32>(h >> 32));
++    }
++
++    put_u32(SETTINGS_MAGIC);
++    put_u32(static_cast<u32>(s_studio.recorded_settings.size()));
++    for (const auto& [name, value] : s_studio.recorded_settings)
++    {
++      put_string(name);
++      put_string(value);
 +    }
 +
 +    // Cached states, about one per SAVED_STATE_INTERVAL frames, so that opening the project can continue from the
@@ -1135,6 +1200,31 @@ index 0000000..062bcb7
 +        for (CardStart& c : studio->start_cards)
 +          c = CardStart();
 +        studio->cards_known = false;
++      }
++
++      // The emulation settings the project was made with (projects from older versions do not have them).
++      {
++        u32 settings_magic = 0;
++        if (good && pos + 4 <= size)
++          std::memcpy(&settings_magic, bytes + pos, 4);
++        if (good && settings_magic == SETTINGS_MAGIC)
++        {
++          pos += 4;
++          u32 settings_count = 0;
++          bool read = get_u32(&settings_count);
++          for (u32 i = 0; read && i < settings_count; i++)
++          {
++            std::string name, value;
++            read = get_string(&name) && get_string(&value);
++            if (read)
++              studio->recorded_settings.emplace_back(std::move(name), std::move(value));
++          }
++          if (!read)
++          {
++            studio->recorded_settings.clear();
++            good = false;
++          }
++        }
 +      }
 +
 +      // Cached states. They only mean something for the DuckStation version that wrote them.
@@ -1911,7 +2001,10 @@ index 0000000..062bcb7
 +  if (s_studio.saved_states.empty())
 +    return;
 +
-+  if (s_state.settings_hash != ComputeSettingsHash())
++  // Projects that remember their settings are compared in full; older ones only by the few settings in the hash.
++  const bool settings_differ = !s_studio.settings_difference.empty() ||
++                               (s_studio.recorded_settings.empty() && s_state.settings_hash != ComputeSettingsHash());
++  if (settings_differ)
 +  {
 +    // The states were made with other emulation settings; the movie has to be replayed.
 +    s_studio.saved_states.clear();
@@ -2124,6 +2217,10 @@ index 0000000..062bcb7
 +      out += fmt::format("  The final state differs in: {}\n", end_diff);
 +  }
 +
++  out += "\nEmulation settings:\n" + DescribeEmulationSettings();
++  if (!s_studio.settings_difference.empty())
++    out += "\nDifferent from the ones this project was recorded with:\n" + s_studio.settings_difference;
++
 +  return out;
 +}
 +
@@ -2243,6 +2340,43 @@ index 0000000..062bcb7
 +  return true;
 +}
 +
++std::string DescribeEmulationSettings()
++{
++  std::string out;
++  for (const auto& [name, value] : CollectEmulationSettings())
++    out += fmt::format("{}: {}\n", name, value.empty() ? "-" : value);
++  return out;
++}
++
++std::string GetStudioSettingsDifferences()
++{
++  std::lock_guard lock(s_mutex);
++  return s_studio_active.load() ? s_studio.settings_difference : std::string();
++}
++
++bool StudioAdoptCurrentSettings(Error* error)
++{
++  if (s_state.mode != Mode::Studio)
++  {
++    Error::SetStringView(error, TRANSLATE_SV("InputMovie", "TAS Studio is not open."));
++    return false;
++  }
++
++  std::lock_guard lock(s_mutex);
++  s_studio.recorded_settings = CollectEmulationSettings();
++  s_studio.settings_difference.clear();
++  s_state.settings_hash = ComputeSettingsHash();
++
++  // Whatever was computed under the old settings no longer means anything: only the starting point stays.
++  s_studio.greenzone.erase(s_studio.greenzone.upper_bound(0), s_studio.greenzone.end());
++  s_studio.saved_states.clear();
++  s_studio.hashes.clear();
++  s_studio.valid_frames = 0;
++  s_studio.desync_frame = NO_FRAME;
++  Touch();
++  return true;
++}
++
 +std::string GetStudioDeterminismReport()
 +{
 +  std::lock_guard lock(s_mutex);
@@ -2326,6 +2460,7 @@ index 0000000..062bcb7
 +  s_state.path = path.empty() ? GetMoviePath() : path;
 +  s_state.serial = System::GetGameSerial();
 +  s_state.settings_hash = ComputeSettingsHash();
++  s_studio.recorded_settings = CollectEmulationSettings();
 +
 +  // Nothing is written until the first save, so a folder that cannot be checked right now is not fatal. Say what is
 +  // wrong instead of failing, the real problem (if any) is reported with the full path when saving.
@@ -2405,6 +2540,15 @@ index 0000000..062bcb7
 +
 +  s_state = std::move(loaded);
 +  s_studio = std::move(project);
++
++  // Does this project play back under the settings it was recorded with?
++  s_studio.settings_difference = DiffSettings(s_studio.recorded_settings, CollectEmulationSettings());
++  if (!s_studio.settings_difference.empty())
++  {
++    Host::AddKeyedOSDMessage(OSDMessageType::Warning, "InputMovieSettings",
++                             TRANSLATE_STR("InputMovie", "The emulation settings differ from the ones this project was "
++                                                         "recorded with. See the window for details."));
++  }
 +
 +  // Play back from the project's own memory cards. A project from an older version did not store them; the cards that
 +  // are in the system now are the best guess for those.
@@ -2799,10 +2943,10 @@ index 0000000..062bcb7
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..93a1757
+index 0000000..1ca67dc
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,178 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -2937,6 +3081,18 @@ index 0000000..93a1757
 +bool StudioDeterminismTest(u32 frames, Error* error);
 +std::string GetStudioDeterminismReport();
 +
++/// Differences between the emulation settings the project was made with and the current ones (one per line), or empty.
++/// Things like installed RAM, overclocking, the CPU's instruction cache or the BIOS change what the game does, so a
++/// project only plays back under the settings it was recorded with.
++std::string GetStudioSettingsDifferences();
++
++/// Makes the current settings the ones of the project. Everything that was computed with the old ones (cached states,
++/// sync checkpoints) is dropped; the inputs stay.
++bool StudioAdoptCurrentSettings(Error* error);
++
++/// The emulation settings that matter for a project, one "name: value" per line.
++std::string DescribeEmulationSettings();
++
 +/// Describes in which sections (CPU, GPU, ...) two full states differ. Empty if they are identical.
 +std::string DescribeStateDifferences(std::span<const u8> a, std::span<const u8> b);
 +
@@ -2970,7 +3126,7 @@ index 0000000..93a1757
 +
 +} // namespace InputMovie
 diff --git a/src/core/system.cpp b/src/core/system.cpp
-index 9784f11..35838f3 100644
+index 9784f11..d5f9523 100644
 --- a/src/core/system.cpp
 +++ b/src/core/system.cpp
 @@ -26,6 +26,7 @@
@@ -3037,7 +3193,7 @@ index 9784f11..35838f3 100644
    return true;
  }
  
-@@ -3775,6 +3790,120 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
+@@ -3775,6 +3790,125 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
    return SaveStateDataToBuffer(buffer->state_data, &buffer->state_size, error);
  }
  
@@ -3095,6 +3251,11 @@ index 9784f11..35838f3 100644
 +    Pad::SetMemoryCard(slot, std::move(s_tas_cards.real[slot]));
 +    s_tas_cards.swapped[slot] = false;
 +  }
++}
++
++std::string System::GetBIOSHashString()
++{
++  return std::string(BIOS::ImageInfo::GetHashString(s_state.bios_hash).view());
 +}
 +
 +u64 System::HashMainMemory()
@@ -3158,7 +3319,7 @@ index 9784f11..35838f3 100644
  bool System::SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error)
  {
    if (IsShutdown()) [[unlikely]]
-@@ -4026,7 +4155,8 @@ void System::UpdateSpeedLimiterState()
+@@ -4026,7 +4160,8 @@ void System::UpdateSpeedLimiterState()
  
    const float prev_speed = s_state.target_speed;
    s_state.target_speed =
@@ -3168,7 +3329,7 @@ index 9784f11..35838f3 100644
        0.0f :
        (s_state.turbo_enabled ?
           g_settings.turbo_speed :
-@@ -4244,6 +4374,15 @@ void System::SetTurboEnabled(bool enabled)
+@@ -4244,6 +4379,15 @@ void System::SetTurboEnabled(bool enabled)
    UpdateSpeedLimiterState();
  }
  
@@ -3185,10 +3346,10 @@ index 9784f11..35838f3 100644
  {
    if (!IsValid())
 diff --git a/src/core/system.h b/src/core/system.h
-index 1550403..fc8f5d7 100644
+index 1550403..4935587 100644
 --- a/src/core/system.h
 +++ b/src/core/system.h
-@@ -335,6 +335,26 @@ void SaveStateToSlot(bool global, s32 slot);
+@@ -335,6 +335,29 @@ void SaveStateToSlot(bool global, s32 slot);
  /// State data access, use with care as the media path is not updated.
  bool SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error);
  
@@ -3212,10 +3373,13 @@ index 1550403..fc8f5d7 100644
 +/// Hash of main RAM, used to detect when an input movie no longer plays back the same way.
 +u64 HashMainMemory();
 +
++/// Identifies the BIOS in use, as a string. A TAS only plays back with the BIOS it was made with.
++std::string GetBIOSHashString();
++
  /// Returns true if global states should be include in the slot list.
  bool AreGlobalSaveStatesEnabled();
  
-@@ -395,6 +415,10 @@ void SetFastForwardEnabled(bool enabled);
+@@ -395,6 +418,10 @@ void SetFastForwardEnabled(bool enabled);
  bool IsTurboEnabled();
  void SetTurboEnabled(bool enabled);
  
@@ -3532,10 +3696,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..222430e
+index 0000000..452d3ae
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1284 @@
+@@ -0,0 +1,1319 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -4054,6 +4218,7 @@ index 0000000..222430e
 +  file->addAction(tr("Save &Backup"), this, &TASStudioWindow::onSaveBackup);
 +  file->addAction(tr("&Verify Project"), this, &TASStudioWindow::onVerifyProject);
 +  file->addAction(tr("&Determinism Test..."), this, &TASStudioWindow::onDeterminismTest);
++  file->addAction(tr("Use &Current Emulation Settings"), this, &TASStudioWindow::onAdoptSettings);
 +  file->addSeparator();
 +  m_recent_menu = file->addMenu(tr("&Recent"));
 +  connect(m_recent_menu, &QMenu::aboutToShow, this, &TASStudioWindow::rebuildRecentMenu);
@@ -4717,6 +4882,7 @@ index 0000000..222430e
 +                  [this, path, verify]() {
 +                    rememberProject(path);
 +                    statusBar()->showMessage(tr("Opened: %1").arg(QDir::toNativeSeparators(path)), 6000);
++                    showSettingsDifferences();
 +                    if (verify)
 +                      onVerifyProject();
 +                  });
@@ -4791,6 +4957,39 @@ index 0000000..222430e
 +  requestCoreCall([](Error* error) { return InputMovie::StudioVerify(error); });
 +}
 +
++void TASStudioWindow::showSettingsDifferences()
++{
++  const QString differences = QString::fromStdString(InputMovie::GetStudioSettingsDifferences());
++  if (differences.isEmpty())
++    return;
++
++  QMessageBox* box = new QMessageBox(
++    QMessageBox::Warning, tr("Different emulation settings"),
++    tr("This project was recorded with other emulation settings, so it will not play back the same way. Its stored "
++       "states were not used.\n\n%1\nChange them back in DuckStation's settings (Console / Emulation) and open the "
++       "project again. Or keep the new ones with File > Use Current Emulation Settings: the stored states and sync "
++       "checkpoints are then discarded.")
++      .arg(differences),
++    QMessageBox::Ok, this);
++  box->setAttribute(Qt::WA_DeleteOnClose);
++  box->setObjectName(QStringLiteral("settingsDifferences"));
++  box->open();
++}
++
++void TASStudioWindow::onAdoptSettings()
++{
++  const auto answer = QMessageBox::question(
++    this, tr("Use Current Emulation Settings"),
++    tr("The project will use the current emulation settings from now on. Its stored states and sync checkpoints were "
++       "made with the old ones and are discarded; the inputs stay.\n\nThe current settings are:\n%1\nContinue?")
++      .arg(QString::fromStdString(InputMovie::DescribeEmulationSettings())));
++  if (answer != QMessageBox::Yes)
++    return;
++
++  requestCoreCall([](Error* error) { return InputMovie::StudioAdoptCurrentSettings(error); },
++                  [this]() { statusBar()->showMessage(tr("The project now uses the current emulation settings."), 8000); });
++}
++
 +void TASStudioWindow::onDeterminismTest()
 +{
 +  bool ok = false;
@@ -4822,10 +5021,10 @@ index 0000000..222430e
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..ed4ba10
+index 0000000..068658f
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,207 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -4969,6 +5168,7 @@ index 0000000..ed4ba10
 +  void onSaveBackup();
 +  void onVerifyProject();
 +  void onDeterminismTest();
++  void onAdoptSettings();
 +  void onInsertFrames();
 +  void onDeleteFrames();
 +
@@ -4985,6 +5185,7 @@ index 0000000..ed4ba10
 +  QWidget* createBranchesPanel();
 +  QWidget* createMarkersPanel();
 +
++  void showSettingsDifferences();
 +  void rebuildRecentMenu();
 +  void rememberProject(const QString& path);
 +  QString startDirectory() const;
