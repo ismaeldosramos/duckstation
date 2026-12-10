@@ -329,10 +329,10 @@ index 5173e3e42..abb60b147 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 000000000..42775dbc6
+index 000000000..6f9a5b206
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2692 @@
+@@ -0,0 +1,2711 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -507,7 +507,9 @@ index 000000000..42775dbc6
 +  int phase = 0; ///< 0 idle, 1 first run, 2 second run, 3 third run (one frame at a time, paused after each)
 +  u32 start = 0;
 +  u32 target = 0;
-+  std::string round_trip; ///< differences found by saving and loading the same state, empty if none
++  std::string round_trip;      ///< differences found by saving and loading the same state, empty if none
++  std::string round_trip_core; ///< the same, with the studio's own handling of a loaded state switched off
++  bool suppress_load_hook = false;
 +  std::vector<u8> start_state, end_state_1, end_state_2, end_state_3;
 +  std::vector<u64> hashes[3];
 +  u32 steps = 0; ///< pauses and resumes done by the third run
@@ -1991,6 +1993,8 @@ index 000000000..42775dbc6
 +  }
 +
 +  s_cursor.store(frame, std::memory_order_relaxed);
++  if (s_test.suppress_load_hook)
++    return; // determinism test: look at what the emulator's own loading does, without the studio's changes
 +
 +  // The cached states were taken after this frame's Analog press had been applied.
 +  s_state.toggle_applied_frame = frame;
@@ -2171,6 +2175,7 @@ index 000000000..42775dbc6
 +  for (size_t i = 0; i < sa.size(); i++)
 +  {
 +    size_t differing = 0, first = 0;
++    std::string bytes;
 +    const size_t size = sa[i].end - sa[i].begin;
 +    for (size_t j = 0; j < size; j++)
 +    {
@@ -2178,6 +2183,9 @@ index 000000000..42775dbc6
 +      {
 +        if (differing == 0)
 +          first = j;
++        if (differing < 4)
++          bytes += fmt::format("{}+0x{:X}: {:02X}->{:02X}", differing ? ", " : "", j, a[sa[i].begin + j],
++                               b[sb[i].begin + j]);
 +        differing++;
 +      }
 +    }
@@ -2186,7 +2194,8 @@ index 000000000..42775dbc6
 +    {
 +      if (!out.empty())
 +        out += "; ";
-+      out += fmt::format("{} ({} of {} bytes, the first at +0x{:X})", sa[i].name, differing, size, first);
++      out += fmt::format("{} ({} of {} bytes, the first at +0x{:X}; {}{})", sa[i].name, differing, size, first, bytes,
++                         differing > 4 ? ", ..." : "");
 +    }
 +  }
 +  return out;
@@ -2199,9 +2208,19 @@ index 000000000..42775dbc6
 +  const DeterminismTest& t = s_test;
 +  std::string out = fmt::format("Determinism test: {} frames, starting at frame {}.\n\n", t.target - t.start, t.start);
 +
-+  out += t.round_trip.empty() ? "Saving and loading the same state: nothing is lost.\n" :
-+                                fmt::format("Saving and loading the same state LOSES information, it differs in: {}\n",
-+                                            t.round_trip);
++  if (t.round_trip_core.empty() && t.round_trip.empty())
++  {
++    out += "Saving and loading the same state: nothing is lost.\n";
++  }
++  else
++  {
++    out += "Saving and loading the same state LOSES information.\n";
++    out += t.round_trip_core.empty() ?
++             "  DuckStation's own loading: nothing is lost.\n" :
++             fmt::format("  DuckStation's own loading: it differs in: {}\n", t.round_trip_core);
++    out += t.round_trip.empty() ? "  Loaded the way TAS Studio does: nothing is lost.\n" :
++                                  fmt::format("  Loaded the way TAS Studio does: it differs in: {}\n", t.round_trip);
++  }
 +
 +  const size_t n = std::min(t.hashes[0].size(), t.hashes[1].size());
 +  size_t first = n;
@@ -2217,11 +2236,12 @@ index 000000000..42775dbc6
 +
 +  if (first == n && end_diff.empty() && t.hashes[0].size() == t.hashes[1].size())
 +  {
-+    out += "Running the same frames twice from that state: identical (RAM after every frame and the final state).\n";
++    out += "Going on from the live state, and going on after loading that state (what going back does): identical (RAM after "
++           "every frame and the final state).\n";
 +  }
 +  else
 +  {
-+    out += "Running the same frames twice from that state: DIFFERENT.\n";
++    out += "Going on from the live state, and going on after loading that state (what going back does): DIFFERENT.\n";
 +    if (first < n)
 +      out += fmt::format("  RAM first differs after frame {}.\n", t.start + 1 + static_cast<u32>(first));
 +    if (!end_diff.empty())
@@ -2277,6 +2297,8 @@ index 000000000..42775dbc6
 +  DeterminismTest& t = s_test;
 +  if (t.phase == 1)
 +  {
++    // The first run went on from the live emulator, the way a recording does. Now the same state is loaded, the way
++    // going back in the studio does, and the next runs go on from there.
 +    Error error;
 +    if (!System::SaveStateToMemory(&t.end_state_1, &error))
 +    {
@@ -2286,18 +2308,28 @@ index 000000000..42775dbc6
 +      return false;
 +    }
 +
-+    // The second run starts from the very same state, in the same way a seek loads one.
 +    const bool old_load_devices = g_settings.load_devices_from_save_states;
 +    g_settings.load_devices_from_save_states = true;
-+    const bool loaded = System::LoadStateFromMemory(t.start_state, &error);
++    std::vector<u8> after_core, after;
++
++    // (a) only what DuckStation's own loading does
++    t.suppress_load_hook = true;
++    bool ok = System::LoadStateFromMemory(t.start_state, &error) && System::SaveStateToMemory(&after_core, &error);
++    t.suppress_load_hook = false;
++    // (b) loaded as a seek does, including what the studio does to a loaded state
++    ok = ok && System::LoadStateFromMemory(t.start_state, &error) && System::SaveStateToMemory(&after, &error);
 +    g_settings.load_devices_from_save_states = old_load_devices;
-+    if (!loaded)
++    if (!ok)
 +    {
 +      t.report = fmt::format("Determinism test failed: cannot load the state: {}", error.GetDescription());
 +      t.phase = 0;
 +      t.completions++;
 +      return false;
 +    }
++
++    t.round_trip_core = DescribeStateDifferences(t.start_state, after_core);
++    t.round_trip = DescribeStateDifferences(t.start_state, after);
++    t.start_state = std::move(after);
 +
 +    t.phase = 2;
 +    return true;
@@ -2391,31 +2423,18 @@ index 000000000..42775dbc6
 +  // Playback semantics for everything the test does: it must never record over the movie.
 +  s_studio.seek_target = t.target;
 +
-+  // 1. Save and load the same state. A state that does not come back as it was saved can never replay exactly.
-+  std::vector<u8> before, after;
++  // 1. Save the state. The first run goes on from the live emulator, without loading anything: that is what happened
++  //    while the movie was being recorded.
 +  Error state_error;
-+  if (!System::SaveStateToMemory(&before, &state_error))
++  if (!System::SaveStateToMemory(&t.start_state, &state_error))
 +  {
 +    s_studio.seek_target = NO_FRAME;
 +    Error::SetString(error, fmt::format("Cannot save the state: {}", state_error.GetDescription()));
 +    return false;
 +  }
 +
-+  const bool old_load_devices = g_settings.load_devices_from_save_states;
-+  g_settings.load_devices_from_save_states = true;
-+  const bool loaded = System::LoadStateFromMemory(before, &state_error);
-+  g_settings.load_devices_from_save_states = old_load_devices;
-+  if (!loaded || !System::SaveStateToMemory(&after, &state_error))
-+  {
-+    s_studio.seek_target = NO_FRAME;
-+    Error::SetString(error, fmt::format("Cannot load the state: {}", state_error.GetDescription()));
-+    return false;
-+  }
-+
-+  t.round_trip = DescribeStateDifferences(before, after);
-+  t.start_state = std::move(after);
-+
-+  // 2. Run the frames, load the state again, run them again. The seek machinery does the running.
++  // 2. Run the frames, load the state, run them again (continuously, then one frame at a time). The seek machinery
++  //    does the running.
 +  t.phase = 1;
 +  System::SetUnlimitedSpeed(true);
 +  s_studio.speed_overridden = true;
@@ -3780,10 +3799,10 @@ index a28a836b5..6111d9faf 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 000000000..318aae433
+index 000000000..a2d0d928c
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1320 @@
+@@ -0,0 +1,1321 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -5079,8 +5098,9 @@ index 000000000..318aae433
 +  bool ok = false;
 +  const int frames = QInputDialog::getInt(
 +    this, tr("Determinism Test"),
-+    tr("Runs this many frames three times from the current frame and compares the runs: twice without\n"
-+       "stopping, then one frame at a time with a pause after each one (like the frame advance button).\n"
++    tr("Runs this many frames three times from the current frame and compares the runs: once going on from\n"
++       "the live emulator (like when recording), then after loading the same state, without stopping and\n"
++       "one frame at a time (like going back and pressing frame advance).\n"
 +       "Do not touch the emulator while it runs.\n\nFrames:"),
 +    600, 10, 20000, 10, &ok);
 +  if (ok)
