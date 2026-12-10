@@ -1,5 +1,5 @@
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 8cf60d4..b0b040e 100644
+index 8cf60d45f..b0b040e2d 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
 @@ -96,6 +96,8 @@ add_library(core
@@ -12,7 +12,7 @@ index 8cf60d4..b0b040e 100644
    interrupt_controller.h
    jogcon.cpp
 diff --git a/src/core/analog_controller.cpp b/src/core/analog_controller.cpp
-index ba858f4..9a53933 100644
+index ba858f4cf..9a539333a 100644
 --- a/src/core/analog_controller.cpp
 +++ b/src/core/analog_controller.cpp
 @@ -19,7 +19,10 @@
@@ -106,7 +106,7 @@ index ba858f4..9a53933 100644
  {
    if (m_analog_locked)
 diff --git a/src/core/analog_controller.h b/src/core/analog_controller.h
-index 832539a..1f81a59 100644
+index 832539ab3..1f81a5917 100644
 --- a/src/core/analog_controller.h
 +++ b/src/core/analog_controller.h
 @@ -74,6 +74,8 @@ public:
@@ -136,7 +136,7 @@ index 832539a..1f81a59 100644
  
    // TODO: Set this with command 0x4D and increase response length in digital mode accordingly
 diff --git a/src/core/controller.h b/src/core/controller.h
-index d05a040..d87b851 100644
+index d05a04002..d87b851a3 100644
 --- a/src/core/controller.h
 +++ b/src/core/controller.h
 @@ -84,6 +84,22 @@ public:
@@ -163,7 +163,7 @@ index d05a040..d87b851 100644
    virtual void LoadSettings(const SettingsInterface& si, const char* section, bool initial) = 0;
  
 diff --git a/src/core/core.vcxproj b/src/core/core.vcxproj
-index 097d0b1..2e406f7 100644
+index 097d0b1f5..2e406f713 100644
 --- a/src/core/core.vcxproj
 +++ b/src/core/core.vcxproj
 @@ -61,6 +61,7 @@
@@ -183,7 +183,7 @@ index 097d0b1..2e406f7 100644
      <ClInclude Include="interrupt_controller.h" />
      <ClInclude Include="jogcon.h" />
 diff --git a/src/core/core.vcxproj.filters b/src/core/core.vcxproj.filters
-index b8c801c..a839a54 100644
+index b8c801c40..a839a541a 100644
 --- a/src/core/core.vcxproj.filters
 +++ b/src/core/core.vcxproj.filters
 @@ -45,6 +45,7 @@
@@ -203,7 +203,7 @@ index b8c801c..a839a54 100644
      <ClInclude Include="shader_cache_version.h" />
      <ClInclude Include="video_shadergen.h" />
 diff --git a/src/core/digital_controller.cpp b/src/core/digital_controller.cpp
-index 925922e..9cee79f 100644
+index 925922e94..9cee79f40 100644
 --- a/src/core/digital_controller.cpp
 +++ b/src/core/digital_controller.cpp
 @@ -81,6 +81,18 @@ u32 DigitalController::GetButtonStateBits() const
@@ -226,7 +226,7 @@ index 925922e..9cee79f 100644
  {
    m_transfer_state = TransferState::Idle;
 diff --git a/src/core/digital_controller.h b/src/core/digital_controller.h
-index dcca39a..7906d2e 100644
+index dcca39a77..7906d2ebb 100644
 --- a/src/core/digital_controller.h
 +++ b/src/core/digital_controller.h
 @@ -48,6 +48,8 @@ public:
@@ -239,7 +239,7 @@ index dcca39a..7906d2e 100644
    void ResetTransferState() override;
    bool Transfer(const u8 data_in, u8* data_out) override;
 diff --git a/src/core/hotkeys.cpp b/src/core/hotkeys.cpp
-index 5173e3e..abb60b1 100644
+index 5173e3e42..abb60b147 100644
 --- a/src/core/hotkeys.cpp
 +++ b/src/core/hotkeys.cpp
 @@ -12,6 +12,7 @@
@@ -329,10 +329,10 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..100c871
+index 000000000..42775dbc6
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2608 @@
+@@ -0,0 +1,2692 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -504,12 +504,13 @@ index 0000000..100c871
 +/// State of StudioDeterminismTest().
 +struct DeterminismTest
 +{
-+  int phase = 0; ///< 0 idle, 1 first run, 2 second run
++  int phase = 0; ///< 0 idle, 1 first run, 2 second run, 3 third run (one frame at a time, paused after each)
 +  u32 start = 0;
 +  u32 target = 0;
 +  std::string round_trip; ///< differences found by saving and loading the same state, empty if none
-+  std::vector<u8> start_state, end_state_1, end_state_2;
-+  std::vector<u64> hashes[2];
++  std::vector<u8> start_state, end_state_1, end_state_2, end_state_3;
++  std::vector<u64> hashes[3];
++  u32 steps = 0; ///< pauses and resumes done by the third run
 +  std::string report;
 +  u32 completions = 0;
 +};
@@ -1943,6 +1944,16 @@ index 0000000..100c871
 +  {
 +    FinishSeek();
 +  }
++  else if (testing && s_test.phase == 3)
++  {
++    // Third run of the determinism test: the emulator is paused after every frame and resumed from the host, like the
++    // frame advance button does. The pause itself has already happened (FrameStep() pauses in FrameDone()).
++    s_test.steps++;
++    Host::RunOnCoreThread([]() {
++      if (s_test.phase == 3)
++        System::FrameStep();
++    });
++  }
 +  else if (at_end)
 +  {
 +    s_studio.seek_target = NO_FRAME;
@@ -2217,6 +2228,42 @@ index 0000000..100c871
 +      out += fmt::format("  The final state differs in: {}\n", end_diff);
 +  }
 +
++  // Third run: paused and resumed after every frame, compared with the first (continuous) run.
++  {
++    const size_t m = std::min(t.hashes[0].size(), t.hashes[2].size());
++    size_t first_step = m;
++    for (size_t i = 0; i < m; i++)
++    {
++      if (t.hashes[0][i] != t.hashes[2][i])
++      {
++        first_step = i;
++        break;
++      }
++    }
++    const std::string step_diff = DescribeStateDifferences(t.end_state_1, t.end_state_3);
++
++    if (first_step == m && step_diff.empty() && t.hashes[0].size() == t.hashes[2].size())
++    {
++      out += fmt::format("Running them one frame at a time, paused and resumed after every frame ({} pauses): "
++                         "identical to the continuous run.\n",
++                         t.steps);
++    }
++    else
++    {
++      out += fmt::format("Running them one frame at a time, paused and resumed after every frame ({} pauses): "
++                         "DIFFERENT from the continuous run.\n",
++                         t.steps);
++      if (t.hashes[0].size() != t.hashes[2].size())
++        out += fmt::format("  It ran {} frames instead of {}.\n", t.hashes[2].size(), t.hashes[0].size());
++      if (first_step < m)
++        out += fmt::format("  RAM first differs after frame {}.\n", t.start + 1 + static_cast<u32>(first_step));
++      if (!step_diff.empty())
++        out += fmt::format("  The final state differs in: {}\n", step_diff);
++      out += "  Pausing and resuming changes the emulation: a movie recorded while running continuously does not play "
++             "back identically when it is stepped, and the other way round.\n";
++    }
++  }
++
 +  out += "\nEmulation settings:\n" + DescribeEmulationSettings();
 +  if (!s_studio.settings_difference.empty())
 +    out += "\nDifferent from the ones this project was recorded with:\n" + s_studio.settings_difference;
@@ -2256,8 +2303,44 @@ index 0000000..100c871
 +    return true;
 +  }
 +
++  if (t.phase == 2)
++  {
++    Error error;
++    if (!System::SaveStateToMemory(&t.end_state_2, &error))
++    {
++      t.report = fmt::format("Determinism test failed: cannot save the state: {}", error.GetDescription());
++      t.phase = 0;
++      t.completions++;
++      return false;
++    }
++
++    // The third run starts from the same state again, but is paused and resumed after every frame. That is what
++    // happens when you step with the frame advance button, and it is not what happens in a continuous recording.
++    const bool old_load_devices = g_settings.load_devices_from_save_states;
++    g_settings.load_devices_from_save_states = true;
++    const bool loaded = System::LoadStateFromMemory(t.start_state, &error);
++    g_settings.load_devices_from_save_states = old_load_devices;
++    if (!loaded)
++    {
++      t.report = fmt::format("Determinism test failed: cannot load the state: {}", error.GetDescription());
++      t.phase = 0;
++      t.completions++;
++      return false;
++    }
++
++    t.phase = 3;
++    t.steps = 1; // the first frame advance is the one queued below
++    s_studio.seek_target = t.target;
++    System::PauseSystem(true); // really stop, then step: the way a person pauses and presses frame advance
++    Host::RunOnCoreThread([]() {
++      if (s_test.phase == 3)
++        System::FrameStep();
++    });
++    return true;
++  }
++
 +  Error error;
-+  System::SaveStateToMemory(&t.end_state_2, &error);
++  System::SaveStateToMemory(&t.end_state_3, &error);
 +  {
 +    std::lock_guard lock(s_mutex);
 +    t.report = BuildDeterminismReport();
@@ -2266,6 +2349,7 @@ index 0000000..100c871
 +    t.start_state.clear();
 +    t.end_state_1.clear();
 +    t.end_state_2.clear();
++    t.end_state_3.clear();
 +    Touch();
 +  }
 +  return false;
@@ -2943,7 +3027,7 @@ index 0000000..100c871
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..1ca67dc
+index 000000000..1ca67dc48
 --- /dev/null
 +++ b/src/core/input_movie.h
 @@ -0,0 +1,178 @@
@@ -3126,7 +3210,7 @@ index 0000000..1ca67dc
 +
 +} // namespace InputMovie
 diff --git a/src/core/system.cpp b/src/core/system.cpp
-index 9784f11..d5f9523 100644
+index 9784f11de..d5f95238e 100644
 --- a/src/core/system.cpp
 +++ b/src/core/system.cpp
 @@ -26,6 +26,7 @@
@@ -3346,7 +3430,7 @@ index 9784f11..d5f9523 100644
  {
    if (!IsValid())
 diff --git a/src/core/system.h b/src/core/system.h
-index 1550403..4935587 100644
+index 155040399..4935587a8 100644
 --- a/src/core/system.h
 +++ b/src/core/system.h
 @@ -335,6 +335,29 @@ void SaveStateToSlot(bool global, s32 slot);
@@ -3391,7 +3475,7 @@ index 1550403..4935587 100644
  bool IsRewinding();
  void SetRewindState(bool enabled);
 diff --git a/src/core/timing_event.cpp b/src/core/timing_event.cpp
-index 3c5f055..0b5beae 100644
+index 3c5f055ee..0b5beae3d 100644
 --- a/src/core/timing_event.cpp
 +++ b/src/core/timing_event.cpp
 @@ -13,6 +13,9 @@
@@ -3539,7 +3623,7 @@ index 3c5f055..0b5beae 100644
          std::string_view event_name = event->GetName();
          sw.Do(&event_name);
 diff --git a/src/duckstation-qt/CMakeLists.txt b/src/duckstation-qt/CMakeLists.txt
-index 0bd6658..5b59a8c 100644
+index 0bd66588d..5b59a8c48 100644
 --- a/src/duckstation-qt/CMakeLists.txt
 +++ b/src/duckstation-qt/CMakeLists.txt
 @@ -81,6 +81,8 @@ set(SRCS
@@ -3552,7 +3636,7 @@ index 0bd6658..5b59a8c 100644
    debuggingsettingswidget.h
    debuggingsettingswidget.ui
 diff --git a/src/duckstation-qt/duckstation-qt.vcxproj b/src/duckstation-qt/duckstation-qt.vcxproj
-index b0307c0..652345d 100644
+index b0307c0a9..652345daf 100644
 --- a/src/duckstation-qt/duckstation-qt.vcxproj
 +++ b/src/duckstation-qt/duckstation-qt.vcxproj
 @@ -26,6 +26,7 @@
@@ -3572,7 +3656,7 @@ index b0307c0..652345d 100644
      <QtMoc Include="achievementlogindialog.h" />
      <QtMoc Include="controllerbindingwidgets.h" />
 diff --git a/src/duckstation-qt/duckstation-qt.vcxproj.filters b/src/duckstation-qt/duckstation-qt.vcxproj.filters
-index f8f1ed3..93e8829 100644
+index f8f1ed32b..93e882918 100644
 --- a/src/duckstation-qt/duckstation-qt.vcxproj.filters
 +++ b/src/duckstation-qt/duckstation-qt.vcxproj.filters
 @@ -25,6 +25,7 @@
@@ -3592,7 +3676,7 @@ index f8f1ed3..93e8829 100644
      <QtMoc Include="folderssettingswidget.h" />
      <QtMoc Include="achievementsettingswidget.h" />
 diff --git a/src/duckstation-qt/mainwindow.cpp b/src/duckstation-qt/mainwindow.cpp
-index c2107d5..598ea03 100644
+index c2107d53b..598ea03c5 100644
 --- a/src/duckstation-qt/mainwindow.cpp
 +++ b/src/duckstation-qt/mainwindow.cpp
 @@ -8,6 +8,7 @@
@@ -3666,7 +3750,7 @@ index c2107d5..598ea03 100644
  {
    QtUtils::OpenURL(this, QUrl::fromLocalFile(QString::fromStdString(EmuFolders::DataRoot)));
 diff --git a/src/duckstation-qt/mainwindow.h b/src/duckstation-qt/mainwindow.h
-index a28a836..6111d9f 100644
+index a28a836b5..6111d9faf 100644
 --- a/src/duckstation-qt/mainwindow.h
 +++ b/src/duckstation-qt/mainwindow.h
 @@ -33,6 +33,7 @@ class ControllerSettingsWindow;
@@ -3696,10 +3780,10 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..452d3ae
+index 000000000..318aae433
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1319 @@
+@@ -0,0 +1,1320 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -4995,7 +5079,8 @@ index 0000000..452d3ae
 +  bool ok = false;
 +  const int frames = QInputDialog::getInt(
 +    this, tr("Determinism Test"),
-+    tr("Runs this many frames twice from the current frame and compares both runs.\n"
++    tr("Runs this many frames three times from the current frame and compares the runs: twice without\n"
++       "stopping, then one frame at a time with a pause after each one (like the frame advance button).\n"
 +       "Do not touch the emulator while it runs.\n\nFrames:"),
 +    600, 10, 20000, 10, &ok);
 +  if (ok)
@@ -5021,7 +5106,7 @@ index 0000000..452d3ae
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..068658f
+index 000000000..068658f7f
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
 @@ -0,0 +1,207 @@
