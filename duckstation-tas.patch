@@ -345,10 +345,10 @@ index 5173e3e42..abb60b147 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 000000000..bc4ec89a5
+index 000000000..d3d64b7fd
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2738 @@
+@@ -0,0 +1,2911 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -520,6 +520,14 @@ index 000000000..bc4ec89a5
 +};
 +
 +/// State of StudioDeterminismTest().
++/// Hash of one section of a full state, taken after a frame of the determinism test.
++struct SectionHash
++{
++  std::string name;
++  size_t size;
++  u64 hash;
++};
++
 +struct DeterminismTest
 +{
 +  int phase = 0; ///< 0 idle, 1 first run, 2 second run, 3 third run (one frame at a time, paused after each)
@@ -530,6 +538,7 @@ index 000000000..bc4ec89a5
 +  bool suppress_load_hook = false;
 +  std::vector<u8> start_state, end_state_1, end_state_2, end_state_3;
 +  std::vector<u64> hashes[3];
++  std::vector<std::vector<SectionHash>> sections[3]; ///< per frame, per state section: where the runs first diverge
 +  u32 steps = 0; ///< pauses and resumes done by the third run
 +  std::string report;
 +  u32 completions = 0;
@@ -542,6 +551,7 @@ index 000000000..bc4ec89a5
 +std::atomic<u32> s_revision{0};
 +std::atomic<u32> s_cursor{0};
 +
++void RecordSectionHashes(int run);
 +void StudioOnStop();
 +void StudioFrameBoundary();
 +void StudioResume();
@@ -937,7 +947,9 @@ index 000000000..bc4ec89a5
 +  return true;
 +}
 +
-+void StopInternal(bool save, bool announce = true)
++/// `studio_save`: TAS Studio projects are never saved on their own (closing the game, opening another project, closing
++/// the window): only File > Save, Save As, Save Backup and an explicit StudioClose(true) write the file.
++void StopInternal(bool save, bool announce = true, bool studio_save = false)
 +{
 +  if (s_state.mode == Mode::Inactive)
 +    return;
@@ -948,7 +960,7 @@ index 000000000..bc4ec89a5
 +  if (old_mode == Mode::Studio)
 +    StudioOnStop();
 +
-+  if (save && (old_mode == Mode::Recording || old_mode == Mode::Studio))
++  if (save && (old_mode == Mode::Recording || (old_mode == Mode::Studio && studio_save)))
 +  {
 +    Error error;
 +    if (SaveToDisk(&error))
@@ -1962,7 +1974,10 @@ index 000000000..bc4ec89a5
 +
 +  const bool testing = (s_test.phase != 0);
 +  if (testing)
++  {
 +    s_test.hashes[s_test.phase - 1].push_back(System::HashMainMemory());
++    RecordSectionHashes(s_test.phase - 1);
++  }
 +
 +  // The test must not be disturbed by (or disturb) the checkpoints and cached states.
 +  const bool out_of_sync = !testing && CheckpointHash(frame, PlaybackSemantics());
@@ -2182,6 +2197,57 @@ index 000000000..bc4ec89a5
 +  return sections;
 +}
 +
++u64 HashBytes(const u8* data, size_t size)
++{
++  u64 hash = 0x9E3779B97F4A7C15ull ^ size;
++  size_t i = 0;
++  for (; i + 8 <= size; i += 8)
++  {
++    u64 word;
++    std::memcpy(&word, data + i, 8);
++    hash = (hash ^ word) * 0x100000001B3ull;
++    hash ^= hash >> 29;
++  }
++  for (; i < size; i++)
++    hash = (hash ^ data[i]) * 0x100000001B3ull;
++  return hash ^ (hash >> 32);
++}
++
++/// SplitStateSections() is slow, so the split of the previous state is reused as long as every marker is still where
++/// it was.
++const std::vector<StateSection>& SplitStateSectionsCached(std::span<const u8> data, std::vector<StateSection>& cache)
++{
++  bool valid = !cache.empty() && cache.back().end == data.size();
++  for (size_t i = 0; valid && i < cache.size(); i++)
++  {
++    if (i == 0 && cache[i].name == "(start)")
++      continue;
++    const u32 length = static_cast<u32>(cache[i].name.size());
++    valid = cache[i].begin + 4 + length <= data.size() && std::memcmp(data.data() + cache[i].begin, &length, 4) == 0 &&
++            std::memcmp(data.data() + cache[i].begin + 4, cache[i].name.data(), length) == 0;
++  }
++  if (!valid)
++    cache = SplitStateSections(data);
++  return cache;
++}
++
++void RecordSectionHashes(int run)
++{
++  static std::vector<StateSection> cache;
++  std::vector<u8> data;
++  Error error;
++  std::vector<SectionHash> out;
++  if (System::SaveStateToMemory(&data, &error))
++  {
++    for (const StateSection& section : SplitStateSectionsCached(data, cache))
++    {
++      out.push_back({section.name, section.end - section.begin,
++                     HashBytes(data.data() + section.begin, section.end - section.begin)});
++    }
++  }
++  s_test.sections[run].push_back(std::move(out));
++}
++
 +} // namespace
 +
 +std::string DescribeStateDifferences(std::span<const u8> a, std::span<const u8> b)
@@ -2200,11 +2266,66 @@ index 000000000..bc4ec89a5
 +
 +  if (!same_layout)
 +  {
-+    size_t first = 0;
-+    while (first < a.size() && first < b.size() && a[first] == b[first])
-+      first++;
-+    return fmt::format("the states have a different layout ({} and {} bytes); first byte that differs: {}", a.size(),
-+                       b.size(), first);
++    // Say which sections have another size (or exist in only one of the states); the sections that have the same
++    // size in both are still compared byte by byte.
++    std::string out = fmt::format("the states have a different layout ({} and {} bytes). ", a.size(), b.size());
++    std::vector<bool> used(sb.size(), false);
++    std::string sizes;
++    std::string same_size;
++    for (const StateSection& x : sa)
++    {
++      size_t match = sb.size();
++      for (size_t j = 0; j < sb.size(); j++)
++      {
++        if (!used[j] && sb[j].name == x.name)
++        {
++          match = j;
++          break;
++        }
++      }
++
++      const size_t size_a = x.end - x.begin;
++      if (match == sb.size())
++      {
++        sizes += fmt::format("{}{} only in the first ({} bytes)", sizes.empty() ? "" : ", ", x.name, size_a);
++        continue;
++      }
++
++      used[match] = true;
++      const size_t size_b = sb[match].end - sb[match].begin;
++      if (size_a != size_b)
++      {
++        sizes += fmt::format("{}{}: {} vs {} bytes ({:+})", sizes.empty() ? "" : ", ", x.name, size_a, size_b,
++                             static_cast<long long>(size_b) - static_cast<long long>(size_a));
++        continue;
++      }
++
++      size_t differing = 0, first = 0;
++      for (size_t j = 0; j < size_a; j++)
++      {
++        if (a[x.begin + j] != b[sb[match].begin + j])
++        {
++          if (differing++ == 0)
++            first = j;
++        }
++      }
++      if (differing > 0)
++      {
++        same_size += fmt::format("{}{} ({} of {} bytes, the first at +0x{:X})", same_size.empty() ? "" : ", ", x.name,
++                                 differing, size_a, first);
++      }
++    }
++    for (size_t j = 0; j < sb.size(); j++)
++    {
++      if (!used[j])
++        sizes += fmt::format("{}{} only in the second ({} bytes)", sizes.empty() ? "" : ", ", sb[j].name,
++                             sb[j].end - sb[j].begin);
++    }
++
++    out += "Sections with another size: " + (sizes.empty() ? std::string("none") : sizes) + ".";
++    if (!same_size.empty())
++      out += " Sections of the same size that differ: " + same_size + ".";
++    return out;
 +  }
 +
 +  std::string out;
@@ -2238,6 +2359,52 @@ index 000000000..bc4ec89a5
 +}
 +
 +namespace {
++
++/// Where two runs of the determinism test first stop being identical, per state section.
++std::string DescribeSectionDivergence(const std::vector<std::vector<SectionHash>>& a,
++                                      const std::vector<std::vector<SectionHash>>& b, u32 start)
++{
++  const size_t n = std::min(a.size(), b.size());
++  std::vector<std::pair<size_t, std::string>> firsts;
++  std::vector<std::string> seen;
++  for (size_t i = 0; i < n; i++)
++  {
++    for (const SectionHash& x : a[i])
++    {
++      if (std::find(seen.begin(), seen.end(), x.name) != seen.end())
++        continue;
++
++      const SectionHash* y = nullptr;
++      for (const SectionHash& candidate : b[i])
++      {
++        if (candidate.name == x.name)
++        {
++          y = &candidate;
++          break;
++        }
++      }
++
++      if (!y)
++        continue;
++      if (y->size != x.size)
++        firsts.emplace_back(i, fmt::format("{} (size {} vs {})", x.name, x.size, y->size));
++      else if (y->hash != x.hash)
++        firsts.emplace_back(i, x.name);
++      else
++        continue;
++      seen.push_back(x.name);
++    }
++  }
++
++  if (firsts.empty())
++    return std::string();
++
++  std::ranges::stable_sort(firsts, {}, &std::pair<size_t, std::string>::first);
++  std::string out;
++  for (const auto& [index, text] : firsts)
++    out += fmt::format("{}{} at frame {}", out.empty() ? "" : ", ", text, start + 1 + static_cast<u32>(index));
++  return out;
++}
 +
 +std::string BuildDeterminismReport()
 +{
@@ -2280,6 +2447,9 @@ index 000000000..bc4ec89a5
 +    out += "Going on from the live state, and going on after loading that state (what going back does): DIFFERENT.\n";
 +    if (first < n)
 +      out += fmt::format("  RAM first differs after frame {}.\n", t.start + 1 + static_cast<u32>(first));
++    const std::string where = DescribeSectionDivergence(t.sections[0], t.sections[1], t.start);
++    if (!where.empty())
++      out += fmt::format("  State sections, in the order they first differ: {}\n", where);
 +    if (!end_diff.empty())
 +      out += fmt::format("  The final state differs in: {}\n", end_diff);
 +  }
@@ -2313,6 +2483,9 @@ index 000000000..bc4ec89a5
 +        out += fmt::format("  It ran {} frames instead of {}.\n", t.hashes[2].size(), t.hashes[0].size());
 +      if (first_step < m)
 +        out += fmt::format("  RAM first differs after frame {}.\n", t.start + 1 + static_cast<u32>(first_step));
++      const std::string step_where = DescribeSectionDivergence(t.sections[0], t.sections[2], t.start);
++      if (!step_where.empty())
++        out += fmt::format("  State sections, in the order they first differ: {}\n", step_where);
 +      if (!step_diff.empty())
 +        out += fmt::format("  The final state differs in: {}\n", step_diff);
 +      out += "  Pausing and resuming changes the emulation: a movie recorded while running continuously does not play "
@@ -2837,7 +3010,7 @@ index 000000000..bc4ec89a5
 +void StudioClose(bool save)
 +{
 +  if (s_state.mode == Mode::Studio)
-+    StopInternal(save);
++    StopInternal(save, true, save);
 +}
 +
 +void StudioSetFrame(u32 frame, u32 pad_index, const PadInput& input)
@@ -3849,10 +4022,10 @@ index a28a836b5..6111d9faf 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 000000000..f1d8b6227
+index 000000000..237078bc7
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1348 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -4545,7 +4718,8 @@ index 000000000..f1d8b6227
 +void TASStudioWindow::closeEvent(QCloseEvent* event)
 +{
 +  m_timer->stop();
-+  Host::RunOnCoreThread([]() { InputMovie::StudioClose(true); });
++  // Nothing is saved on its own: File > Save (Ctrl+S) is the only way, so closing the window cannot overwrite a project.
++  Host::RunOnCoreThread([]() { InputMovie::StudioClose(false); });
 +  QMainWindow::closeEvent(event);
 +  Q_EMIT closed();
 +}
