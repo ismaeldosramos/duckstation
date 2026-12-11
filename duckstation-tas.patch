@@ -345,10 +345,10 @@ index 5173e3e42..abb60b147 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 000000000..6f9a5b206
+index 000000000..bc4ec89a5
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2711 @@
+@@ -0,0 +1,2738 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -506,6 +506,8 @@ index 000000000..6f9a5b206
 +  u32 desync_frame = NO_FRAME;
 +  bool verifying = false;
 +  u32 verify_completions = 0;
++  u32 resync_count = 0;                  ///< Divergences accepted automatically (auto resync)
++  u32 last_resync_frame = NO_FRAME;
 +  bool recording_mode = false;
 +  bool seek_turbo = true;
 +  bool speed_overridden = false; ///< System::SetUnlimitedSpeed(true) is active because of a seek
@@ -1695,6 +1697,10 @@ index 000000000..6f9a5b206
 +
 +namespace {
 +
++/// Auto resync: when playback stops matching the recording, accept the emulation as it is now instead of stopping.
++/// Not part of the project and not reset with it. Off in the core by default; the window turns it on.
++std::atomic<bool> s_auto_resync{false};
++
 +void Touch()
 +{
 +  s_revision.fetch_add(1, std::memory_order_relaxed);
@@ -1895,6 +1901,20 @@ index 000000000..6f9a5b206
 +  {
 +    if (s_studio.hashes[k] == hash)
 +      return false;
++
++    if (s_auto_resync.load(std::memory_order_relaxed) && !s_studio.verifying && frame > 0)
++    {
++      // Accept the emulation as it is now: everything stored from this frame on (states, checkpoints) belongs to the
++      // timeline that no longer happens and is dropped; the inputs stay. Playback goes on.
++      InvalidateAfterLocked(frame - 1);
++      s_studio.hashes.resize(k);
++      s_studio.hashes.push_back(hash);
++      s_studio.valid_frames = frame;
++      s_studio.resync_count++;
++      s_studio.last_resync_frame = frame;
++      Touch();
++      return false;
++    }
 +
 +    // Everything stored from here on belongs to the timeline that no longer happens.
 +    if (s_studio.desync_frame == NO_FRAME)
@@ -2522,6 +2542,8 @@ index 000000000..6f9a5b206
 +  st.desync_frame = s_studio.desync_frame;
 +  st.checkpoint_count = static_cast<u32>(s_studio.hashes.size());
 +  st.verify_completions = s_studio.verify_completions;
++  st.resync_count = s_studio.resync_count;
++  st.last_resync_frame = s_studio.last_resync_frame;
 +  st.determinism_completions = s_test.completions;
 +  st.pad_count = s_state.pad_count;
 +  st.pad_slots = s_state.pad_slots;
@@ -2917,6 +2939,11 @@ index 000000000..6f9a5b206
 +  s_studio.seek_turbo = enabled;
 +}
 +
++void StudioSetAutoResync(bool enabled)
++{
++  s_auto_resync.store(enabled, std::memory_order_relaxed);
++}
++
 +bool StudioSeek(u32 target, Error* error)
 +{
 +  if (s_state.mode != Mode::Studio)
@@ -3062,10 +3089,10 @@ index 000000000..6f9a5b206
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 000000000..1ca67dc48
+index 000000000..ea336d560
 --- /dev/null
 +++ b/src/core/input_movie.h
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,185 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -3166,6 +3193,8 @@ index 000000000..1ca67dc48
 +  u32 state_count = 0;
 +  u32 desync_frame = 0xFFFFFFFF; ///< First checkpoint where playback stopped matching the recording, if any.
 +  u32 checkpoint_count = 0;      ///< Number of stored desync checkpoints (0: sync cannot be verified).
++  u32 resync_count = 0;          ///< Divergences accepted by auto resync since the project was opened.
++  u32 last_resync_frame = 0xFFFFFFFF; ///< Frame of the last auto resync, if any.
 +  u32 verify_completions = 0;    ///< Counts finished StudioVerify() runs, also those that stopped on a desync.
 +  u32 determinism_completions = 0; ///< Counts finished StudioDeterminismTest() runs.
 +  u32 pad_count = 0;
@@ -3234,6 +3263,11 @@ index 000000000..1ca67dc48
 +void StudioDeleteFrames(u32 frame, u32 count);
 +void StudioSetRecordingMode(bool enabled);
 +void StudioSetSeekTurbo(bool enabled);
++
++/// Auto resync: when playback stops matching the recording, keep going with the current emulation as the new truth
++/// (states and checkpoints from that frame on are regenerated; inputs stay) instead of stopping at a desync. Does not
++/// apply to Verify Project. This hides the cause of a desync; it does not fix it.
++void StudioSetAutoResync(bool enabled);
 +
 +/// Moves the emulator to the given frame and pauses there.
 +bool StudioSeek(u32 frame, Error* error);
@@ -3815,10 +3849,10 @@ index a28a836b5..6111d9faf 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 000000000..a2d0d928c
+index 000000000..f1d8b6227
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
-@@ -0,0 +1,1321 @@
+@@ -0,0 +1,1347 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "tasstudiowindow.h"
@@ -4403,6 +4437,20 @@ index 000000000..a2d0d928c
 +  m_turbo_seek->setToolTip(tr("Run as fast as possible (no speed limit) while moving to another frame."));
 +  connect(m_turbo_seek, &QCheckBox::toggled, this,
 +          [](bool checked) { Host::RunOnCoreThread([checked]() { InputMovie::StudioSetSeekTurbo(checked); }); });
++  m_auto_resync = new QCheckBox(tr("Auto resync"), box);
++  m_auto_resync->setToolTip(tr("When playback stops matching the recording (a desync), accept what the emulator does now "
++                               "and keep going, instead of stopping. Your inputs stay, but what happens on screen from "
++                               "that frame on may differ from before. This hides the desync, it does not fix its cause."));
++  {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    m_auto_resync->setChecked(settings.value(QStringLiteral("autoResync"), true).toBool());
++  }
++  Host::RunOnCoreThread([checked = m_auto_resync->isChecked()]() { InputMovie::StudioSetAutoResync(checked); });
++  connect(m_auto_resync, &QCheckBox::toggled, this, [](bool checked) {
++    QSettings settings(QStringLiteral("DuckStation-TAS"), QStringLiteral("TASStudio"));
++    settings.setValue(QStringLiteral("autoResync"), checked);
++    Host::RunOnCoreThread([checked]() { InputMovie::StudioSetAutoResync(checked); });
++  });
 +  m_restore_position = new QCheckBox(tr("Auto-restore last position"), box);
 +  m_restore_position->setToolTip(tr("When a project is opened, go back to the frame it was left at."));
 +  {
@@ -4421,6 +4469,7 @@ index 000000000..a2d0d928c
 +
 +  layout->addWidget(m_follow_cursor);
 +  layout->addWidget(m_turbo_seek);
++  layout->addWidget(m_auto_resync);
 +  layout->addWidget(m_restore_position);
 +  layout->addWidget(m_recording_mode);
 +  return box;
@@ -4567,6 +4616,17 @@ index 000000000..a2d0d928c
 +    }
 +    m_hint_label->setText(st.active ? QString() :
 +                                      tr("No project is open. Use File > New Project or Open Project."));
++  }
++
++  // Auto resync: tell when the emulation was accepted as the new truth.
++  if (st.resync_count != m_last_resync_count)
++  {
++    if (st.resync_count > m_last_resync_count && st.last_resync_frame != 0xFFFFFFFFu)
++      statusBar()->showMessage(tr("Resynced at frame %1 (the game no longer matched the recording; the current "
++                                  "emulation is now the reference).")
++                                 .arg(st.last_resync_frame),
++                               8000);
++    m_last_resync_count = st.resync_count;
 +  }
 +
 +  // Desync banner: stays until an edit before it makes it meaningless again.
@@ -5142,10 +5202,10 @@ index 000000000..a2d0d928c
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 000000000..068658f7f
+index 000000000..645e2d4ef
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,209 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#pragma once
@@ -5341,6 +5401,8 @@ index 000000000..068658f7f
 +  QPushButton* m_next_marker = nullptr;
 +  QCheckBox* m_follow_cursor = nullptr;
 +  QCheckBox* m_turbo_seek = nullptr;
++  QCheckBox* m_auto_resync = nullptr;
++  u32 m_last_resync_count = 0;
 +  QCheckBox* m_restore_position = nullptr;
 +  QCheckBox* m_recording_mode = nullptr;
 +  QTreeWidget* m_branches = nullptr;
