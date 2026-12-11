@@ -1,5 +1,5 @@
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 8cf60d4..b0b040e 100644
+index 8cf60d45f..b0b040e2d 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
 @@ -96,6 +96,8 @@ add_library(core
@@ -12,7 +12,7 @@ index 8cf60d4..b0b040e 100644
    interrupt_controller.h
    jogcon.cpp
 diff --git a/src/core/analog_controller.cpp b/src/core/analog_controller.cpp
-index ba858f4..9a53933 100644
+index ba858f4cf..9a539333a 100644
 --- a/src/core/analog_controller.cpp
 +++ b/src/core/analog_controller.cpp
 @@ -19,7 +19,10 @@
@@ -106,7 +106,7 @@ index ba858f4..9a53933 100644
  {
    if (m_analog_locked)
 diff --git a/src/core/analog_controller.h b/src/core/analog_controller.h
-index 832539a..1f81a59 100644
+index 832539ab3..1f81a5917 100644
 --- a/src/core/analog_controller.h
 +++ b/src/core/analog_controller.h
 @@ -74,6 +74,8 @@ public:
@@ -136,7 +136,7 @@ index 832539a..1f81a59 100644
  
    // TODO: Set this with command 0x4D and increase response length in digital mode accordingly
 diff --git a/src/core/controller.h b/src/core/controller.h
-index d05a040..d87b851 100644
+index d05a04002..d87b851a3 100644
 --- a/src/core/controller.h
 +++ b/src/core/controller.h
 @@ -84,6 +84,22 @@ public:
@@ -163,7 +163,7 @@ index d05a040..d87b851 100644
    virtual void LoadSettings(const SettingsInterface& si, const char* section, bool initial) = 0;
  
 diff --git a/src/core/core.vcxproj b/src/core/core.vcxproj
-index 097d0b1..2e406f7 100644
+index 097d0b1f5..2e406f713 100644
 --- a/src/core/core.vcxproj
 +++ b/src/core/core.vcxproj
 @@ -61,6 +61,7 @@
@@ -183,7 +183,7 @@ index 097d0b1..2e406f7 100644
      <ClInclude Include="interrupt_controller.h" />
      <ClInclude Include="jogcon.h" />
 diff --git a/src/core/core.vcxproj.filters b/src/core/core.vcxproj.filters
-index b8c801c..a839a54 100644
+index b8c801c40..a839a541a 100644
 --- a/src/core/core.vcxproj.filters
 +++ b/src/core/core.vcxproj.filters
 @@ -45,6 +45,7 @@
@@ -203,7 +203,7 @@ index b8c801c..a839a54 100644
      <ClInclude Include="shader_cache_version.h" />
      <ClInclude Include="video_shadergen.h" />
 diff --git a/src/core/cpu_code_cache.cpp b/src/core/cpu_code_cache.cpp
-index 5c8075a..2a47735 100644
+index 5c8075ae3..2a477353b 100644
 --- a/src/core/cpu_code_cache.cpp
 +++ b/src/core/cpu_code_cache.cpp
 @@ -1202,11 +1202,17 @@ bool CPU::CodeCache::ReadBlockInstructions(u32 start_pc, BlockInstructionList* i
@@ -227,7 +227,7 @@ index 5c8075a..2a47735 100644
        const u32 this_page = Bus::GetRAMCodePageIndex(pc);
        if (this_page != last_page)
 diff --git a/src/core/cpu_core.cpp b/src/core/cpu_core.cpp
-index 888ec84..e89d44b 100644
+index 888ec84ca..e89d44b05 100644
 --- a/src/core/cpu_core.cpp
 +++ b/src/core/cpu_core.cpp
 @@ -316,8 +316,9 @@ bool CPU::DoState(StateWrapper& sw)
@@ -243,7 +243,7 @@ index 888ec84..e89d44b 100644
      UpdateDebugDispatcherFlag();
    }
 diff --git a/src/core/digital_controller.cpp b/src/core/digital_controller.cpp
-index 925922e..9cee79f 100644
+index 925922e94..9cee79f40 100644
 --- a/src/core/digital_controller.cpp
 +++ b/src/core/digital_controller.cpp
 @@ -81,6 +81,18 @@ u32 DigitalController::GetButtonStateBits() const
@@ -266,7 +266,7 @@ index 925922e..9cee79f 100644
  {
    m_transfer_state = TransferState::Idle;
 diff --git a/src/core/digital_controller.h b/src/core/digital_controller.h
-index dcca39a..7906d2e 100644
+index dcca39a77..7906d2ebb 100644
 --- a/src/core/digital_controller.h
 +++ b/src/core/digital_controller.h
 @@ -48,6 +48,8 @@ public:
@@ -279,7 +279,7 @@ index dcca39a..7906d2e 100644
    void ResetTransferState() override;
    bool Transfer(const u8 data_in, u8* data_out) override;
 diff --git a/src/core/hotkeys.cpp b/src/core/hotkeys.cpp
-index 5173e3e..abb60b1 100644
+index 5173e3e42..abb60b147 100644
 --- a/src/core/hotkeys.cpp
 +++ b/src/core/hotkeys.cpp
 @@ -12,6 +12,7 @@
@@ -369,10 +369,10 @@ index 5173e3e..abb60b1 100644
       if (event == InputButtonEvent::Released)
 diff --git a/src/core/input_movie.cpp b/src/core/input_movie.cpp
 new file mode 100644
-index 0000000..454f3e5
+index 000000000..c374c2834
 --- /dev/null
 +++ b/src/core/input_movie.cpp
-@@ -0,0 +1,2979 @@
+@@ -0,0 +1,2991 @@
 +// SPDX-License-Identifier: CC-BY-NC-ND-4.0
 +
 +#include "input_movie.h"
@@ -453,6 +453,11 @@ index 0000000..454f3e5
 +static_assert(sizeof(PadEntry) == 8);
 +
 +constexpr u8 ENTRY_FLAG_ANALOG_TOGGLE = 1u << 0;
++
++/// TAS Studio empties the code cache at every multiple of this many frames of the project (and a state load does it too),
++/// so that cached states, which are only taken at such frames, continue exactly like the live run. Fixed: changing it
++/// changes how the recompiler times events, so projects recorded with another value may not play back.
++constexpr u32 CODE_CACHE_FLUSH_INTERVAL = 60;
 +
 +struct MovieState
 +{
@@ -2023,6 +2028,11 @@ index 0000000..454f3e5
 +  if (!testing && s_studio.state_interval > 0 && (frame % s_studio.state_interval) == 0)
 +    CaptureStateAt(frame);
 +
++  // After the state of this frame was taken: from here on the live run has the same (empty) code cache as a run that
++  // continues from that state.
++  if (frame > 0 && (frame % CODE_CACHE_FLUSH_INTERVAL) == 0)
++    System::FlushCodeCache();
++
 +  if (out_of_sync)
 +  {
 +    s_studio.seek_target = NO_FRAME;
@@ -2735,7 +2745,9 @@ index 0000000..454f3e5
 +  }
 +
 +  // 2. Run the frames, load the state, run them again (continuously, then one frame at a time). The seek machinery
-+  //    does the running.
++  //    does the running. Every run starts with an empty code cache: a loaded state has one, so the live run gets
++  //    the same, as TAS Studio does at its fixed frames.
++  System::FlushCodeCache();
 +  t.phase = 1;
 +  System::SetUnlimitedSpeed(true);
 +  s_studio.speed_overridden = true;
@@ -3354,7 +3366,7 @@ index 0000000..454f3e5
 +} // namespace InputMovie
 diff --git a/src/core/input_movie.h b/src/core/input_movie.h
 new file mode 100644
-index 0000000..ea336d5
+index 000000000..ea336d560
 --- /dev/null
 +++ b/src/core/input_movie.h
 @@ -0,0 +1,185 @@
@@ -3544,7 +3556,7 @@ index 0000000..ea336d5
 +
 +} // namespace InputMovie
 diff --git a/src/core/system.cpp b/src/core/system.cpp
-index 9784f11..628382b 100644
+index 9784f11de..cce39a694 100644
 --- a/src/core/system.cpp
 +++ b/src/core/system.cpp
 @@ -26,6 +26,7 @@
@@ -3611,7 +3623,7 @@ index 9784f11..628382b 100644
    return true;
  }
  
-@@ -3775,6 +3790,132 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
+@@ -3775,6 +3790,138 @@ bool System::SaveStateToBuffer(SaveStateBuffer* buffer, Error* error, u32 screen
    return SaveStateDataToBuffer(buffer->state_data, &buffer->state_size, error);
  }
  
@@ -3674,6 +3686,12 @@ index 9784f11..628382b 100644
 +std::string System::GetBIOSHashString()
 +{
 +  return std::string(BIOS::ImageInfo::GetHashString(s_state.bios_hash).view());
++}
++
++void System::FlushCodeCache()
++{
++  CPU::CodeCache::Reset();
++  InterruptExecution();
 +}
 +
 +void System::GetTickCounters(u64* global_ticks, u64* event_run_ticks, u32* cpu_pending_ticks)
@@ -3744,7 +3762,7 @@ index 9784f11..628382b 100644
  bool System::SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error)
  {
    if (IsShutdown()) [[unlikely]]
-@@ -4026,7 +4167,8 @@ void System::UpdateSpeedLimiterState()
+@@ -4026,7 +4173,8 @@ void System::UpdateSpeedLimiterState()
  
    const float prev_speed = s_state.target_speed;
    s_state.target_speed =
@@ -3754,7 +3772,7 @@ index 9784f11..628382b 100644
        0.0f :
        (s_state.turbo_enabled ?
           g_settings.turbo_speed :
-@@ -4244,6 +4386,15 @@ void System::SetTurboEnabled(bool enabled)
+@@ -4244,6 +4392,15 @@ void System::SetTurboEnabled(bool enabled)
    UpdateSpeedLimiterState();
  }
  
@@ -3771,10 +3789,10 @@ index 9784f11..628382b 100644
  {
    if (!IsValid())
 diff --git a/src/core/system.h b/src/core/system.h
-index 1550403..1c594a5 100644
+index 155040399..06a48b1ab 100644
 --- a/src/core/system.h
 +++ b/src/core/system.h
-@@ -335,6 +335,32 @@ void SaveStateToSlot(bool global, s32 slot);
+@@ -335,6 +335,38 @@ void SaveStateToSlot(bool global, s32 slot);
  /// State data access, use with care as the media path is not updated.
  bool SaveStateDataToBuffer(std::span<u8> data, size_t* data_size, Error* error);
  
@@ -3798,6 +3816,12 @@ index 1550403..1c594a5 100644
 +/// Hash of main RAM, used to detect when an input movie no longer plays back the same way.
 +u64 HashMainMemory();
 +
++/// TAS: empties the recompiler's code cache and returns to the main loop, exactly like loading a state does. The code
++/// cache is hidden history (block boundaries, page protection, fastmem faults): the recompiler checks for events at
++/// the end of every block, so the history changes when events run. TAS Studio calls this at fixed frames, so that
++/// the live run and a run continued from a loaded state have the same cache.
++void FlushCodeCache();
++
 +/// TAS: tick counters, to see whether two runs of the emulator are shifted against each other.
 +void GetTickCounters(u64* global_ticks, u64* event_run_ticks, u32* cpu_pending_ticks);
 +
@@ -3807,7 +3831,7 @@ index 1550403..1c594a5 100644
  /// Returns true if global states should be include in the slot list.
  bool AreGlobalSaveStatesEnabled();
  
-@@ -395,6 +421,10 @@ void SetFastForwardEnabled(bool enabled);
+@@ -395,6 +427,10 @@ void SetFastForwardEnabled(bool enabled);
  bool IsTurboEnabled();
  void SetTurboEnabled(bool enabled);
  
@@ -3819,7 +3843,7 @@ index 1550403..1c594a5 100644
  bool IsRewinding();
  void SetRewindState(bool enabled);
 diff --git a/src/core/timing_event.cpp b/src/core/timing_event.cpp
-index 3c5f055..0b5beae 100644
+index 3c5f055ee..0b5beae3d 100644
 --- a/src/core/timing_event.cpp
 +++ b/src/core/timing_event.cpp
 @@ -13,6 +13,9 @@
@@ -3967,7 +3991,7 @@ index 3c5f055..0b5beae 100644
          std::string_view event_name = event->GetName();
          sw.Do(&event_name);
 diff --git a/src/duckstation-qt/CMakeLists.txt b/src/duckstation-qt/CMakeLists.txt
-index 0bd6658..5b59a8c 100644
+index 0bd66588d..5b59a8c48 100644
 --- a/src/duckstation-qt/CMakeLists.txt
 +++ b/src/duckstation-qt/CMakeLists.txt
 @@ -81,6 +81,8 @@ set(SRCS
@@ -3980,7 +4004,7 @@ index 0bd6658..5b59a8c 100644
    debuggingsettingswidget.h
    debuggingsettingswidget.ui
 diff --git a/src/duckstation-qt/duckstation-qt.vcxproj b/src/duckstation-qt/duckstation-qt.vcxproj
-index b0307c0..652345d 100644
+index b0307c0a9..652345daf 100644
 --- a/src/duckstation-qt/duckstation-qt.vcxproj
 +++ b/src/duckstation-qt/duckstation-qt.vcxproj
 @@ -26,6 +26,7 @@
@@ -4000,7 +4024,7 @@ index b0307c0..652345d 100644
      <QtMoc Include="achievementlogindialog.h" />
      <QtMoc Include="controllerbindingwidgets.h" />
 diff --git a/src/duckstation-qt/duckstation-qt.vcxproj.filters b/src/duckstation-qt/duckstation-qt.vcxproj.filters
-index f8f1ed3..93e8829 100644
+index f8f1ed32b..93e882918 100644
 --- a/src/duckstation-qt/duckstation-qt.vcxproj.filters
 +++ b/src/duckstation-qt/duckstation-qt.vcxproj.filters
 @@ -25,6 +25,7 @@
@@ -4020,7 +4044,7 @@ index f8f1ed3..93e8829 100644
      <QtMoc Include="folderssettingswidget.h" />
      <QtMoc Include="achievementsettingswidget.h" />
 diff --git a/src/duckstation-qt/mainwindow.cpp b/src/duckstation-qt/mainwindow.cpp
-index c2107d5..598ea03 100644
+index c2107d53b..598ea03c5 100644
 --- a/src/duckstation-qt/mainwindow.cpp
 +++ b/src/duckstation-qt/mainwindow.cpp
 @@ -8,6 +8,7 @@
@@ -4094,7 +4118,7 @@ index c2107d5..598ea03 100644
  {
    QtUtils::OpenURL(this, QUrl::fromLocalFile(QString::fromStdString(EmuFolders::DataRoot)));
 diff --git a/src/duckstation-qt/mainwindow.h b/src/duckstation-qt/mainwindow.h
-index a28a836..6111d9f 100644
+index a28a836b5..6111d9faf 100644
 --- a/src/duckstation-qt/mainwindow.h
 +++ b/src/duckstation-qt/mainwindow.h
 @@ -33,6 +33,7 @@ class ControllerSettingsWindow;
@@ -4124,7 +4148,7 @@ index a28a836..6111d9f 100644
    CoverDownloadWindow* m_cover_download_window = nullptr;
 diff --git a/src/duckstation-qt/tasstudiowindow.cpp b/src/duckstation-qt/tasstudiowindow.cpp
 new file mode 100644
-index 0000000..237078b
+index 000000000..237078bc7
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.cpp
 @@ -0,0 +1,1348 @@
@@ -5478,7 +5502,7 @@ index 0000000..237078b
 +}
 diff --git a/src/duckstation-qt/tasstudiowindow.h b/src/duckstation-qt/tasstudiowindow.h
 new file mode 100644
-index 0000000..645e2d4
+index 000000000..645e2d4ef
 --- /dev/null
 +++ b/src/duckstation-qt/tasstudiowindow.h
 @@ -0,0 +1,209 @@
