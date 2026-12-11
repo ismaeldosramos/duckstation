@@ -202,6 +202,22 @@ index b8c801c40..a839a541a 100644
      <ClInclude Include="fullscreenui.h" />
      <ClInclude Include="shader_cache_version.h" />
      <ClInclude Include="video_shadergen.h" />
+diff --git a/src/core/cpu_core.cpp b/src/core/cpu_core.cpp
+index 888ec84ca..e89d44b05 100644
+--- a/src/core/cpu_core.cpp
++++ b/src/core/cpu_core.cpp
+@@ -316,8 +316,9 @@ bool CPU::DoState(StateWrapper& sw)
+         CPUExecutionMode::Interpreter :
+         ((g_settings.cpu_execution_mode == CPUExecutionMode::Interpreter) ? CPUExecutionMode::CachedInterpreter :
+                                                                             g_settings.cpu_execution_mode);
+-    g_state.gte_completion_tick = 0;
+-    g_state.muldiv_completion_tick = 0;
++    // TAS: do not zero gte_completion_tick/muldiv_completion_tick here. They were just read from the state
++    // (older states get 0 from DoEx). Zeroing them lost the remaining GTE/mult/div stall after every load,
++    // so a run continued from a loaded state took different timing than the live run it came from.
+     UpdateMemoryPointers();
+     UpdateDebugDispatcherFlag();
+   }
 diff --git a/src/core/digital_controller.cpp b/src/core/digital_controller.cpp
 index 925922e94..9cee79f40 100644
 --- a/src/core/digital_controller.cpp
